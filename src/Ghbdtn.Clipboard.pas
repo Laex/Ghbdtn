@@ -18,6 +18,18 @@ type
 
   TClipboardCaptureResult = (ccOk, ccUnavailable, ccUnsupported, ccTooLarge);
 
+const
+  // Formats that keep content out of the clipboard history and the cloud
+  // clipboard; clipboard managers honor the first one too.
+  HistoryMarkerNames: array[0..2] of string = (
+    'ExcludeClipboardContentFromMonitorProcessing',
+    'CanIncludeInClipboardHistory',
+    'CanUploadToCloudClipboard');
+  // The ones whose DWORD value 0 means "no".
+  HistoryDeniedNames: array[0..1] of string = (
+    'CanIncludeInClipboardHistory',
+    'CanUploadToCloudClipboard');
+
 function OpenClipboardWithRetry: Boolean;
 function TryPeekClipboardText(out AText: string; AMaxChars: NativeUInt;
   out ATruncated: Boolean): Boolean;
@@ -141,6 +153,37 @@ begin
   end;
 end;
 
+{ Adds the history markers to the open clipboard. A marker already there keeps
+  its value. Without them the temporary text of a conversion, and the content
+  put back after it, pile up in Win+V. }
+procedure HideOpenClipboardFromHistory;
+var
+  Name: string;
+  Format: UINT;
+  Data: THandle;
+  Ptr: PDWORD;
+begin
+  for Name in HistoryMarkerNames do
+  begin
+    Format := RegisterClipboardFormat(PChar(Name));
+    if (Format = 0) or IsClipboardFormatAvailable(Format) then
+      Continue;
+    Data := GlobalAlloc(GMEM_MOVEABLE, SizeOf(DWORD));
+    if Data = 0 then
+      Continue;
+    Ptr := GlobalLock(Data);
+    if Ptr = nil then
+    begin
+      GlobalFree(Data);
+      Continue;
+    end;
+    Ptr^ := 0;
+    GlobalUnlock(Data);
+    if SetClipboardData(Format, Data) = 0 then
+      GlobalFree(Data);
+  end;
+end;
+
 function TryWriteClipboardText(const AText: string): Boolean;
 var
   Attempt: Integer;
@@ -177,6 +220,7 @@ begin
       if SetClipboardData(CF_UNICODETEXT, Data) <> 0 then
       begin
         Data := 0;
+        HideOpenClipboardFromHistory;
         Exit(True);
       end;
     finally
@@ -365,6 +409,9 @@ begin
         Result := False;
       end;
     end;
+    // An empty snapshot stays an empty clipboard.
+    if Length(ASnapshot.Items) > 0 then
+      HideOpenClipboardFromHistory;
   finally
     CloseClipboard;
   end;

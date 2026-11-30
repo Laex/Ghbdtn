@@ -103,6 +103,37 @@ type
   end;
 
   [TestFixture]
+  TCorpusTests = class
+  public
+    [Test]
+    procedure KeepsCodeAsTyped;
+    [Test]
+    procedure KeepsCommandsAsTyped;
+    [Test]
+    procedure KeepsChatAsTyped;
+    [Test]
+    procedure KeepsTranslitAsTyped;
+    [Test]
+    procedure KeepsEnglishTyposAsTyped;
+    [Test]
+    procedure KeepsRussianTyposAsTyped;
+    [Test]
+    procedure DetectsCommandsOnTheWrongLayout;
+    [Test]
+    procedure DetectsChatOnTheWrongLayout;
+    [Test]
+    procedure DetectsEnglishTyposOnTheWrongLayout;
+    [Test]
+    procedure DetectsRussianTyposOnTheWrongLayout;
+    [Test]
+    procedure KeepsPointerNames;
+    [Test]
+    procedure KeepsLettersInQuotes;
+    [Test]
+    procedure SwitchesRussianWordsStartingWithTheQuoteKey;
+  end;
+
+  [TestFixture]
   TReadingTests = class
   public
     [Test]
@@ -526,6 +557,10 @@ type
     procedure RefusesContentThatCannotBeCopied;
     [Test]
     procedure SequenceChangesWhenTextIsWritten;
+    [Test]
+    procedure KeepsOwnWritesOutOfClipboardHistory;
+    [Test]
+    procedure RestoreKeepsHistoryMarkersOnce;
   end;
 
 implementation
@@ -694,6 +729,163 @@ const
   // Words of a work sample that may still be left on the wrong layout.
   MaxRussianWorkMissed = 0;
   MaxTechnicalTermsMissed = 0;
+{ Own samples of everyday typing, by the kind of text. }
+const
+  CodeCorpus =
+    'begin end procedure function result var const array of string integer boolean if ' +
+    'then else while repeat until for downto try finally except raise nil PByte PChar ' +
+    'PWord LPtr FPtr IntPtr UIntPtr BufPtr ptr Ptr LResult AValue FCount GetItem ' +
+    'SetLength TStringList FreeAndNil Assigned return import export default await ' +
+    'async null undefined typeof println def elif lambda yield self None True False ' +
+    'printf sizeof malloc struct i j x y n tmp idx len str buf cfg ctx src dst msg ' +
+    'err req res ''z'' ''a'' ''b'' ''d'' ''n'' d''; ''Z''; "q" "rb" [0] {x} <br> <td> </div> ';
+  CommandsCorpus =
+    'git status commit push pull fetch rebase checkout merge log diff stash docker ' +
+    'compose build run exec logs kubectl get pods apply delete describe npm install ' +
+    'pip freeze cargo test make clean cmake ninja msbuild cd ls dir mkdir rmdir copy ' +
+    'move del ren type echo find findstr grep sed awk ssh scp curl wget ping tracert ' +
+    'netstat ipconfig systemctl journalctl chmod chown sudo --force --amend -rf -la ' +
+    '/s /q origin main HEAD upstream ';
+  ChatCorpus =
+    'привет как дела что нового давай созвонимся после обеда я уже на месте скинь ' +
+    'ссылку пожалуйста посмотрю вечером ок спасибо договорились хорошо не могу ' +
+    'открыть файл попробуй перезагрузить у меня все работает странно завтра в десять ' +
+    'планерка не забудь отчет почти готов осталось проверить ага щас норм лол ща ' +
+    'пасиб чё нить кста имхо короче типа вообще ';
+  TranslitCorpus =
+    'privet kak dela chto novogo davay sozvonimsya posle obeda ya uzhe na meste skin ' +
+    'ssylku pozhaluysta posmotryu vecherom spasibo dogovorilis horosho zavtra v ' +
+    'desyat planerka ne zabud otchet pochti gotov ostalos proverit ';
+  EnglishTyposCorpus =
+    'teh recieve seperate definately occured untill wich becuase thier freind adress ' +
+    'begining calender enviroment goverment neccessary posible succesful tommorow ' +
+    'wierd ';
+  RussianTyposCorpus =
+    'превет сдесь вообщем будующий следущий извени пожалуста здраствуйте кооператив ' +
+    'програма адрисс сегодя тоесть вобще скачять чтоле незнаю ';
+
+const
+  // Words of each corpus group that may be handled wrongly: switched when
+  // typed as they are, or left on the wrong layout. The limits are the present
+  // behavior and only go down.
+  MaxKeepsCodeAsTyped = 1;
+  MaxKeepsCommandsAsTyped = 1;
+  MaxKeepsChatAsTyped = 1;
+  MaxKeepsTranslitAsTyped = 0;
+  MaxKeepsEnglishTyposAsTyped = 0;
+  MaxKeepsRussianTyposAsTyped = 0;
+  MaxDetectsCommandsOnTheWrongLayout = 9;
+  MaxDetectsChatOnTheWrongLayout = 10;
+  MaxDetectsEnglishTyposOnTheWrongLayout = 1;
+  MaxDetectsRussianTyposOnTheWrongLayout = 0;
+
+{ The words of ACorpus whose switch decision is not the wanted one, each typed
+  on the wrong layout when ADetect. Words without a letter are skipped. }
+function CorpusFailures(const ACorpus: string; ALayout: TLangKind;
+  ADetect: Boolean): TArray<string>;
+var
+  Word, Typed: string;
+begin
+  Result := nil;
+  for Word in ACorpus.Split([' '], TStringSplitOptions.ExcludeEmpty) do
+  begin
+    if ADetect then
+      Typed := ConvertStringSwap(Word)
+    else
+      Typed := Word;
+    if AnalyzeWord(Typed, ALayout, hmBalanced, nil, nil,
+      EmptyPhrase).NeedsSwitch <> ADetect then
+      Result := Result + [Word];
+  end;
+end;
+
+procedure CheckCorpus(const ACorpus: string; ALayout: TLangKind;
+  ADetect: Boolean; AMax: Integer);
+var
+  Failures: TArray<string>;
+begin
+  Failures := CorpusFailures(ACorpus, ALayout, ADetect);
+  Assert.IsTrue(Length(Failures) <= AMax,
+    Format('%d: %s', [Length(Failures), string.Join(' ', Failures)]));
+end;
+
+procedure TCorpusTests.KeepsCodeAsTyped;
+begin
+  CheckCorpus(CodeCorpus, lkEN, False,
+    MaxKeepsCodeAsTyped);
+end;
+
+procedure TCorpusTests.KeepsCommandsAsTyped;
+begin
+  CheckCorpus(CommandsCorpus, lkEN, False,
+    MaxKeepsCommandsAsTyped);
+end;
+
+procedure TCorpusTests.KeepsChatAsTyped;
+begin
+  CheckCorpus(ChatCorpus, lkRU, False,
+    MaxKeepsChatAsTyped);
+end;
+
+procedure TCorpusTests.KeepsTranslitAsTyped;
+begin
+  CheckCorpus(TranslitCorpus, lkEN, False,
+    MaxKeepsTranslitAsTyped);
+end;
+
+procedure TCorpusTests.KeepsEnglishTyposAsTyped;
+begin
+  CheckCorpus(EnglishTyposCorpus, lkEN, False,
+    MaxKeepsEnglishTyposAsTyped);
+end;
+
+procedure TCorpusTests.KeepsRussianTyposAsTyped;
+begin
+  CheckCorpus(RussianTyposCorpus, lkRU, False,
+    MaxKeepsRussianTyposAsTyped);
+end;
+
+procedure TCorpusTests.DetectsCommandsOnTheWrongLayout;
+begin
+  CheckCorpus(CommandsCorpus, lkRU, True,
+    MaxDetectsCommandsOnTheWrongLayout);
+end;
+
+procedure TCorpusTests.DetectsChatOnTheWrongLayout;
+begin
+  CheckCorpus(ChatCorpus, lkEN, True,
+    MaxDetectsChatOnTheWrongLayout);
+end;
+
+procedure TCorpusTests.DetectsEnglishTyposOnTheWrongLayout;
+begin
+  CheckCorpus(EnglishTyposCorpus, lkRU, True,
+    MaxDetectsEnglishTyposOnTheWrongLayout);
+end;
+
+procedure TCorpusTests.DetectsRussianTyposOnTheWrongLayout;
+begin
+  CheckCorpus(RussianTyposCorpus, lkEN, True,
+    MaxDetectsRussianTyposOnTheWrongLayout);
+end;
+
+procedure TCorpusTests.KeepsPointerNames;
+begin
+  CheckCorpus('ptr Ptr PByte PChar PWord LPtr FPtr IntPtr UIntPtr BufPtr PByte;',
+    lkEN, False, 0);
+end;
+
+procedure TCorpusTests.KeepsLettersInQuotes;
+begin
+  CheckCorpus('''z'' ''a'' ''b'' ''Z'' ''d''; "q" "rb" d''; ''z'', ',
+    lkEN, False, 0);
+end;
+
+procedure TCorpusTests.SwitchesRussianWordsStartingWithTheQuoteKey;
+begin
+  CheckCorpus('это эта эти экран этаж эхо', lkEN, True, 0);
+end;
+
 { TDetectionTests }
 
 { The words of AWords whose switch decision equals ASwitched, each typed on
@@ -1290,14 +1482,14 @@ var
   Analysis: TAnalysisResult;
   Phrase: TPhraseContext;
 begin
-  Analysis := AnalyzeWord('byst', lkEN);
+  Analysis := AnalyzeWord('dthe', lkEN);
   Assert.IsFalse(Analysis.NeedsSwitch);
   Phrase := PhraseOf([lkRU, lkRU]);
-  Analysis := AnalyzeWord('byst', lkEN, hmBalanced, nil, nil, Phrase);
+  Analysis := AnalyzeWord('dthe', lkEN, hmBalanced, nil, nil, Phrase);
   Assert.IsTrue(Analysis.NeedsSwitch);
-  Assert.AreEqual('иные', Analysis.ConvertedText);
+  Assert.AreEqual('веру', Analysis.ConvertedText);
   Phrase := PhraseOf([lkRU, lkRU, lkRU]);
-  Analysis := AnalyzeWord('byst', lkEN, hmCautious, nil, nil, Phrase);
+  Analysis := AnalyzeWord('dthe', lkEN, hmCautious, nil, nil, Phrase);
   Assert.IsFalse(Analysis.NeedsSwitch);
 end;
 
@@ -1305,10 +1497,10 @@ procedure TAnalyzerTests.EnglishContextKeepsABorderlineWord;
 var
   Analysis: TAnalysisResult;
 begin
-  Analysis := AnalyzeWord('pderf', lkEN);
+  Analysis := AnalyzeWord('celf', lkEN);
   Assert.IsTrue(Analysis.NeedsSwitch);
-  Assert.AreEqual('звука', Analysis.ConvertedText);
-  Analysis := AnalyzeWord('pderf', lkEN, hmBalanced, nil, nil, PhraseOf([lkEN, lkEN]));
+  Assert.AreEqual('суда', Analysis.ConvertedText);
+  Analysis := AnalyzeWord('celf', lkEN, hmBalanced, nil, nil, PhraseOf([lkEN, lkEN]));
   Assert.IsFalse(Analysis.NeedsSwitch);
 end;
 
@@ -1567,6 +1759,8 @@ procedure TAnalyzerTests.KeepsTechnicalTermWhoseRussianReadingIsAWord;
 begin
   Assert.IsFalse(AnalyzeWord('учу', lkRU).NeedsSwitch);
   Assert.IsFalse(AnalyzeWord('сап', lkRU).NeedsSwitch);
+  Assert.IsFalse(AnalyzeWord('exe', lkEN).NeedsSwitch);
+  Assert.IsFalse(AnalyzeWord('cfg', lkEN).NeedsSwitch);
 end;
 
 procedure TAnalyzerTests.KeepsPrefixOfTechnicalTerm;
@@ -4107,11 +4301,68 @@ begin
   end;
 end;
 
+procedure AssertHiddenFromHistory;
+var
+  Name: string;
+  Data: TBytes;
+begin
+  for Name in HistoryMarkerNames do
+    Assert.IsTrue(IsClipboardFormatAvailable(RegisterClipboardFormat(PChar(Name))),
+      Name);
+  for Name in HistoryDeniedNames do
+  begin
+    Data := ReadPayload(RegisterClipboardFormat(PChar(Name)));
+    Assert.IsTrue(Length(Data) >= SizeOf(DWORD), Name);
+    Assert.AreEqual(Cardinal(0), PCardinal(@Data[0])^, Name);
+  end;
+end;
+
+procedure TClipboardTests.KeepsOwnWritesOutOfClipboardHistory;
+var
+  Original: TClipboardSnapshot;
+  CaptureResult: TClipboardCaptureResult;
+  HadOriginal: Boolean;
+begin
+  HadOriginal := TryCaptureClipboard(Original, CaptureResult);
+  try
+    Assert.IsTrue(TryWriteClipboardText('Ghbdtn hidden'));
+    AssertHiddenFromHistory;
+  finally
+    if HadOriginal then
+      TryRestoreClipboard(Original)
+    else
+      TryClearClipboard;
+  end;
+end;
+
+procedure TClipboardTests.RestoreKeepsHistoryMarkersOnce;
+var
+  Original, First, Second: TClipboardSnapshot;
+  CaptureResult: TClipboardCaptureResult;
+  HadOriginal: Boolean;
+begin
+  HadOriginal := TryCaptureClipboard(Original, CaptureResult);
+  try
+    Assert.IsTrue(TryWriteClipboardText('Ghbdtn restored'));
+    Assert.IsTrue(TryCaptureClipboard(First, CaptureResult));
+    Assert.IsTrue(TryRestoreClipboard(First));
+    AssertHiddenFromHistory;
+    Assert.IsTrue(TryCaptureClipboard(Second, CaptureResult));
+    Assert.AreEqual(Integer(Length(First.Items)), Integer(Length(Second.Items)));
+  finally
+    if HadOriginal then
+      TryRestoreClipboard(Original)
+    else
+      TryClearClipboard;
+  end;
+end;
+
 initialization
   TDUnitX.RegisterTestFixture(TLayoutTests);
   TDUnitX.RegisterTestFixture(TUpdateTests);
   TDUnitX.RegisterTestFixture(TAnalyzerTests);
   TDUnitX.RegisterTestFixture(TDetectionTests);
+  TDUnitX.RegisterTestFixture(TCorpusTests);
   TDUnitX.RegisterTestFixture(TReadingTests);
   TDUnitX.RegisterTestFixture(TInputBufferTests);
   TDUnitX.RegisterTestFixture(TLeftShiftStateTests);

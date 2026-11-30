@@ -362,6 +362,26 @@ begin
   Result := (LetterCount >= 2) and (LetterCount <= 4);
 end;
 
+{ A quoted literal of one or two Latin letters ('z', "rb"), or the end of one
+  with the statement (d';). The quote keys type "э" and "Э", so without this
+  the literal reads as a Russian word of three or four letters. }
+function IsQuotedLetters(const AWord: string): Boolean;
+var
+  Body: string;
+  I: Integer;
+begin
+  Body := AWord.TrimRight([';', ',']);
+  if (Length(Body) = 2) and (Body[2] = '''') then
+    Exit(CharInSet(Body[1], ['a'..'z', 'A'..'Z']) and AWord.EndsWith(';'));
+  if (Length(Body) < 3) or (Length(Body) > 4) or
+     not CharInSet(Body[1], ['''', '"']) or (Body[Length(Body)] <> Body[1]) then
+    Exit(False);
+  for I := 2 to Length(Body) - 1 do
+    if not CharInSet(Body[I], ['a'..'z', 'A'..'Z']) then
+      Exit(False);
+  Result := True;
+end;
+
 function IsProtectedToken(const S: string): Boolean;
 var
   I, LetterCount: Integer;
@@ -372,6 +392,11 @@ begin
      (Pos('\', S) > 0) or (Pos('/', S) > 0) or
      (Pos('_', S) > 0) or (Pos('=', S) > 0) or
      (Pos(':', S) > 0) then
+    Exit(True);
+
+  // Pointer names of code (ptr, PByte, LPtr, IntPtr).
+  if S.EndsWith('Ptr') or SameText(S, 'ptr') or SameText(S, 'pbyte') or
+     SameText(S, 'pchar') or SameText(S, 'pword') then
     Exit(True);
 
   HasLatin := False;
@@ -589,8 +614,9 @@ begin
   // ":BPYM" is "ЖИЗНЬ" and "<SK" is "БЫЛ": the capital was stripped before
   // the abbreviation check, so the key has to be seen on the original word.
   // A colon between other letters stays protected: it is also "key:value".
-  if IsProtectedToken(CleanW) and
-     not (IsShortAbbreviation(CleanW) and HasShiftedLetterKey(AWord)) then
+  if IsQuotedLetters(AWord) or
+     (IsProtectedToken(CleanW) and
+      not (IsShortAbbreviation(CleanW) and HasShiftedLetterKey(AWord))) then
   begin
     Result.Mark := dmLeave;
     TraceHeuristic(Head + ' reason=protected switch=0');
