@@ -12,6 +12,7 @@ uses
   Ghbdtn.FieldWatch,
   Ghbdtn.Hotkeys,
   Ghbdtn.KeyState,
+  Ghbdtn.Gestures,
   Ghbdtn.InputQueue,
   Ghbdtn.InputWorker,
   Ghbdtn.Learning,
@@ -38,36 +39,28 @@ type
     FInputBuffer: TInputBuffer;
     FQueue: TInputQueue;
     FWorker: TInputWorker;
-    FLastLShiftTime: UInt64;
-    FLeftShiftDown: Boolean;
-    FPendingDoubleShift: Boolean;
-    FRightShiftDown: Boolean;
-    FLastRShiftTime: UInt64;
-    FPendingDoubleRightShift: Boolean;
-    FRightUsedAsModifier: Boolean;
-    FRightTapCount: Integer;
-    FRightTapTick: UInt64;
+    FLeftShift: TShiftTapGesture;
+    FRightShift: TShiftTapGesture;
     FLastCaseText: string;
     FLastSelectionOriginal: string;
     FLastSelectionConverted: string;
     FCaseLock: TCriticalSection;
     FSelectionArmed: Boolean;
     FSelectionArmedTick: UInt64;
-    FShiftTapCount: Integer;
-    FShiftTapTick: UInt64;
-    FShiftUsedAsModifier: Boolean;
     FOnLangChange: TLangChangeEvent;
     FLastLang: TLangKind;
     FLastHKL: HKL;
     FSuppressLayoutSoundUntil: UInt64;
     FFocusLayoutQuietUntil: UInt64;
     FLastWindow: HWND;
+    FLastNotifiedWindow: HWND;
     FCurrentProcess: string;
     FLastExternalWindow: HWND;
     FLastExternalProcess: string;
     FWindowContextReady: Boolean;
     FTemporarilyDisabledProcess: string;
     FLastConvertedText: string;
+    FLastUndoOriginal: string;
     FLastConvertedLen: Integer;
     FLastConversionTick: UInt64;
     FLastTypedWord: string;
@@ -94,16 +87,9 @@ type
     FEarlyBlocked: Boolean;
     FEarlyLang: TLangKind;
     FPendingLang: TLangKind;
-    FCtrlDown: Boolean;
-    FCtrlClean: Boolean;
-    FCtrlDownTick: UInt64;
-    FCtrlTapTick: UInt64;
-    FRCtrlDown: Boolean;
-    FRCtrlClean: Boolean;
-    FRCtrlDownTick: UInt64;
+    FLeftCtrl: TCtrlTapGesture;
+    FRightCtrl: TCtrlTapGesture;
     FIgnoredShiftClean: Boolean;
-    FFullscreenCheckTick: UInt64;
-    FFullscreenPaused: Boolean;
     FFieldWatcher: TFieldWatcher;
     FGloballyPaused: Boolean;
     FPauseUntil: UInt64;
@@ -123,12 +109,7 @@ type
     procedure ArmSelectionGesture;
     procedure ResetShiftGestureState;
     procedure MarkShiftUsedAsModifier;
-    procedure ClearShiftPressFlags;
-    function ReadLeftShiftTransition(AIsKeyDown, AIsKeyUp: Boolean): TLeftShiftTransition;
-    procedure NoteSelectionShiftTap;
     function IsLayoutHotkeyChord: Boolean;
-    procedure HandleSelectionLeftShift(ATransition: TLeftShiftTransition);
-    procedure HandleSoloLeftShift(ATransition: TLeftShiftTransition);
     procedure IgnoreLeftShiftWhileDisabled(AIsKeyDown, AIsKeyUp: Boolean);
     procedure NoteIgnoredKey(AVirtualKey: DWORD; AIsKeyDown,
       AIsKeyUp: Boolean; const AReason: string);
@@ -187,6 +168,8 @@ type
     procedure SecureFieldEntered(AKind: TSecureFieldKind);
     function IgnoredReason: string;
     function GetProcessNameForWindow(AWindow: HWND): string;
+    procedure SyncForegroundContext(AWindow: HWND);
+    procedure QueueSettingsSave;
     procedure EnqueueWork(const AItem: TInputWorkItem);
     procedure QueueLearningSave(const AWord: string; AAction: TLearningAction);
     function LearningProcessName: string;
@@ -255,8 +238,8 @@ const
   CtrlTapMaxHoldMs = 400;
   MaxLineChars = 512;
   CodeFenceKeyCount = 3;
-  FullscreenCheckMs = 500;
   SelectionArmWindowMs = 4000;
+  FieldWatcherShutdownWaitMs = 250;
   MouseDragSlop = 4;
   LowLevelHookExtended = $01;
   LowLevelHookUp = $80;
@@ -316,7 +299,15 @@ begin
   FInputBuffer := TInputBuffer.Create;
   FCaseLock := TCriticalSection.Create;
   FQueue := TInputQueue.Create;
-  FWorker := TInputWorker.Create(FQueue);
+  FWorker := TInputWorker.Create(FQueue,
+    procedure(const AText: string)
+    begin
+      RememberCaseText(AText);
+    end,
+    procedure(const AOriginal, AConverted: string)
+    begin
+      RememberSelectionConversion(AOriginal, AConverted);
+    end);
   FWorker.Start;
   FFieldWatcher := TFieldWatcher.Create(
     procedure(AKind: TSecureFieldKind)
@@ -332,9 +323,17 @@ destructor TKbdHookManager.Destroy;
 begin
   StopHook;
   FFieldWatcher.Terminate;
-  FFieldWatcher.WaitFor;
-  TThread.RemoveQueuedEvents(FFieldWatcher);
-  FFieldWatcher.Free;
+  if WaitForSingleObject(FFieldWatcher.Handle, FieldWatcherShutdownWaitMs) =
+     WAIT_OBJECT_0 then
+  begin
+    TThread.RemoveQueuedEvents(FFieldWatcher);
+    FFieldWatcher.Free;
+  end
+  else
+  begin
+    TThread.RemoveQueuedEvents(FFieldWatcher);
+    FFieldWatcher.FreeOnTerminate := True;
+  end;
   FQueue.Stop;
   FWorker.WaitFor;
   FWorker.Free;
@@ -421,6 +420,7 @@ procedure TKbdHookManager.ClearLastConversion;
 begin
   ClearCaseFix;
   FLastConvertedText := '';
+  FLastUndoOriginal := '';
   FLastConvertedLen := 0;
   FSwitchDelimiter := Default(TSwitchDelimiter);
   FLastConversionTick := 0;
@@ -523,6 +523,7 @@ begin
   else
   begin
     Item.TrailingKey := Word(AVKCode);
+    FConsumedDelimiterVK := Word(AVKCode);
     FCaseFixShown := Fixed;
     FCaseFixTrailingVK := Word(AVKCode);
   end;
@@ -609,6 +610,7 @@ begin
   Item.OldWordLength := Old;
   Item.NewText := NewText;
   Item.TrailingKey := Word(AVKCode);
+  FConsumedDelimiterVK := Word(AVKCode);
   Item.KeepLayout := True;
   ClearLastCase;
   ClearLastConversion;
@@ -629,26 +631,20 @@ begin
   FInputBuffer.Clear;
   ClearEarlySwitch;
   FLineText := '';
-  FCtrlClean := False;
-  FCtrlTapTick := 0;
-  FRCtrlClean := False;
+  FLeftCtrl.Spoil;
+  FRightCtrl.Spoil;
   ClearLastConversion;
   FBackspaceRun := 0;
-  FPendingDoubleShift := False;
+  FLeftShift.ClearPressFlags;
+  FRightShift.ClearPressFlags;
   FSelectionArmed := False;
   FSelectionArmedTick := 0;
-  FShiftTapCount := 0;
-  FShiftTapTick := 0;
-  FShiftUsedAsModifier := False;
   FQuestionFixPending := False;
   FAwaitQuestionSpace := False;
   FConsumedDelimiterVK := 0;
   FPendingLang := lkUnknown;
   FPendingPhraseLang := lkUnknown;
-  FPendingDoubleRightShift := False;
-  FRightUsedAsModifier := False;
-  FRightTapCount := 0;
-  FRightTapTick := 0;
+  FHotkeyKey := 0;
   FHotkeyPending := False;
   ClearLastCase;
 end;
@@ -713,10 +709,8 @@ begin
   begin
     FSelectionArmed := False;
     FSelectionArmedTick := 0;
-    FShiftTapCount := 0;
-    FShiftTapTick := 0;
-    FRightTapCount := 0;
-    FRightTapTick := 0;
+    FLeftShift.ClearSelectionTaps;
+    FRightShift.ClearSelectionTaps;
   end;
 end;
 
@@ -724,49 +718,20 @@ procedure TKbdHookManager.ArmSelectionGesture;
 begin
   FSelectionArmed := True;
   FSelectionArmedTick := GetTickCount64;
-  FLastLShiftTime := 0;
-  FPendingDoubleShift := False;
-  FLastRShiftTime := 0;
-  FPendingDoubleRightShift := False;
-  FRightTapCount := 0;
-  FRightTapTick := 0;
-  FShiftTapCount := 0;
-  FShiftTapTick := 0;
+  FLeftShift.ClearSelectionTaps;
+  FRightShift.ClearSelectionTaps;
 end;
 
 procedure TKbdHookManager.ResetShiftGestureState;
 begin
-  FPendingDoubleShift := False;
-  FLastLShiftTime := 0;
-  FShiftTapCount := 0;
-  FShiftTapTick := 0;
-  FLeftShiftDown := False;
-  FShiftUsedAsModifier := False;
-  FPendingDoubleRightShift := False;
-  FLastRShiftTime := 0;
-  FRightTapCount := 0;
-  FRightTapTick := 0;
-  FRightShiftDown := False;
-  FRightUsedAsModifier := False;
+  FLeftShift.ResetAll;
+  FRightShift.ResetAll;
 end;
 
 procedure TKbdHookManager.MarkShiftUsedAsModifier;
 begin
   // Shift is held together with another key - ignore this press as a gesture.
-  FShiftUsedAsModifier := True;
-  FLastLShiftTime := 0;
-  FPendingDoubleShift := False;
-  FShiftTapCount := 0;
-  FShiftTapTick := 0;
-end;
-
-procedure TKbdHookManager.ClearShiftPressFlags;
-begin
-  FShiftUsedAsModifier := False;
-  FPendingDoubleShift := False;
-  FLastLShiftTime := 0;
-  FShiftTapCount := 0;
-  FShiftTapTick := 0;
+  FLeftShift.MarkUsedAsModifier;
 end;
 
 procedure TKbdHookManager.NotifyMouse(AMessage: WPARAM; const APoint: TPoint);
@@ -855,13 +820,37 @@ begin
   Result := LearningProcessName;
 end;
 
+procedure TKbdHookManager.SyncForegroundContext(AWindow: HWND);
+var
+  ProcessId: DWORD;
+  WindowClass: array[0..255] of Char;
+begin
+  if (AWindow = FLastWindow) and FWindowContextReady then
+    Exit;
+  if AWindow <> FLastWindow then
+  begin
+    FLastWindow := AWindow;
+    ResetContext;
+    FPhrase := EmptyPhrase;
+  end;
+  FCurrentProcess := GetProcessNameForWindow(AWindow);
+  FWindowContextReady := True;
+  ProcessId := 0;
+  GetWindowThreadProcessId(AWindow, ProcessId);
+  WindowClass[0] := #0;
+  GetClassName(AWindow, WindowClass, Length(WindowClass));
+  if IsUsableExternalTarget(ProcessId, GetCurrentProcessId, WindowClass) then
+  begin
+    FLastExternalWindow := AWindow;
+    FLastExternalProcess := FCurrentProcess;
+  end;
+end;
+
 procedure TKbdHookManager.CheckLangChange;
 var
   CurrentLang: TLangKind;
   CurrentHKL: HKL;
   CurrentWindow: HWND;
-  ProcessId: DWORD;
-  WindowClass: array[0..255] of Char;
   PreviousLang: TLangKind;
   Profile: TApplicationProfile;
   WindowChanged: Boolean;
@@ -876,31 +865,14 @@ begin
     ShowCaretNote('Слежение возобновлено');
   end;
   CurrentWindow := GetForegroundWindow;
-  WindowChanged := CurrentWindow <> FLastWindow;
+  WindowChanged := CurrentWindow <> FLastNotifiedWindow;
   if WindowChanged then
   begin
-    FLastWindow := CurrentWindow;
-    ResetContext;
-    FPhrase := EmptyPhrase;
-    FWindowContextReady := False;
+    FLastNotifiedWindow := CurrentWindow;
     // Focus changes report the layout twice (leaving window, then the new one).
     FFocusLayoutQuietUntil := GetTickCount64 + 600;
   end;
-  if not FWindowContextReady then
-  begin
-    FCurrentProcess := GetProcessNameForWindow(CurrentWindow);
-    FWindowContextReady := True;
-    ProcessId := 0;
-    GetWindowThreadProcessId(CurrentWindow, ProcessId);
-    WindowClass[0] := #0;
-    GetClassName(CurrentWindow, WindowClass, Length(WindowClass));
-    if IsUsableExternalTarget(ProcessId, GetCurrentProcessId,
-      WindowClass) then
-    begin
-      FLastExternalWindow := CurrentWindow;
-      FLastExternalProcess := FCurrentProcess;
-    end;
-  end;
+  SyncForegroundContext(CurrentWindow);
 
   if FQueue.IsReplacementPending then
     Exit;
@@ -938,20 +910,12 @@ begin
 end;
 
 function TKbdHookManager.IsFullscreenPaused: Boolean;
-var
-  Tick: UInt64;
 begin
   if not AppSettings.PauseInFullscreen then
     Exit(False);
-  // The shell query is cheap but runs on every key; the answer is reused for
-  // a short while.
-  Tick := GetTickCount64;
-  if (FFullscreenCheckTick = 0) or (Tick - FFullscreenCheckTick > FullscreenCheckMs) then
-  begin
-    FFullscreenPaused := IsForegroundFullscreen;
-    FFullscreenCheckTick := Tick;
-  end;
-  Result := FFullscreenPaused;
+  // Read the cached state updated by the periodic timer so WH_KEYBOARD_LL
+  // never invokes shell RPCs.
+  Result := IsForegroundFullscreenCached;
 end;
 
 { Focus moved into a password or an e-mail field: those take Latin text, so a
@@ -960,9 +924,14 @@ procedure TKbdHookManager.SecureFieldEntered(AKind: TSecureFieldKind);
 var
   Item: TInputWorkItem;
   Profile: TApplicationProfile;
+  CurrentWindow: HWND;
 begin
   if FGloballyPaused or not AppSettings.EnglishInSecureFields or
-     not FWindowContextReady or IsFullscreenPaused then
+     IsFullscreenPaused then
+    Exit;
+  CurrentWindow := GetForegroundWindow;
+  SyncForegroundContext(CurrentWindow);
+  if not FWindowContextReady then
     Exit;
   if AppSettings.IsProcessExcluded(FCurrentProcess) then
     Exit;
@@ -973,7 +942,7 @@ begin
     Exit;
   FillChar(Item, SizeOf(Item), 0);
   Item.Kind := iwSwitchLayout;
-  Item.TargetWindow := GetForegroundWindow;
+  Item.TargetWindow := CurrentWindow;
   Item.TargetLang := lkEN;
   Item.PlaySwitchSound := Profile.SoundOnSwitch;
   EnqueueWork(Item);
@@ -1018,13 +987,22 @@ begin
     SameText(FLastExternalProcess, FTemporarilyDisabledProcess);
 end;
 
+procedure TKbdHookManager.QueueSettingsSave;
+var
+  Item: TInputWorkItem;
+begin
+  FillChar(Item, SizeOf(Item), 0);
+  Item.Kind := iwPersistSettings;
+  EnqueueWork(Item);
+end;
+
 procedure TKbdHookManager.ToggleCurrentApplicationRule;
 begin
   if (FLastExternalProcess = '') or not IsWindow(FLastExternalWindow) then
     Exit;
   AppSettings.SetApplicationRule(FLastExternalProcess,
     not AppSettings.IsAutoSwitchEnabledFor(FLastExternalProcess));
-  AppSettings.SaveToFile;
+  QueueSettingsSave;
   ResetContext;
 end;
 
@@ -1045,7 +1023,7 @@ begin
   if (ProcessName = '') or AppSettings.IsProcessExcluded(ProcessName) then
     Exit;
   AppSettings.AddExclusion(ProcessName);
-  AppSettings.SaveToFile;
+  QueueSettingsSave;
   ResetContext;
 end;
 
@@ -1294,6 +1272,7 @@ begin
       begin
         ManualWord := FInputBuffer.BufferText;
         FLastTypedWord := ManualWord;
+        FLastUndoOriginal := ManualWord;
         FLastConvertedText := Item.NewText;
         FLastConvertedLen := Length(Item.NewText);
         FSwitchDelimiter := Default(TSwitchDelimiter);
@@ -1321,7 +1300,7 @@ begin
   else if FLastConvertedText <> '' then
   begin
     Item.Kind := iwReplaceWord;
-    Undo := PlanSwitchUndo(FLastConvertedText, FSwitchDelimiter);
+    Undo := PlanSwitchUndo(FLastUndoOriginal, FLastConvertedText, FSwitchDelimiter);
     Item.OldWordLength := Undo.EraseCount;
     Item.NewText := Undo.NewText;
     Item.TrailingKey := Undo.TrailingKey;
@@ -1365,36 +1344,6 @@ begin
     QueueLearningSave(ManualWord, laManualSwitch);
 end;
 
-function TKbdHookManager.ReadLeftShiftTransition(AIsKeyDown,
-  AIsKeyUp: Boolean): TLeftShiftTransition;
-var
-  PhysicallyDown: Boolean;
-begin
-  PhysicallyDown := (GetAsyncKeyState(VK_LSHIFT) and $8000) <> 0;
-  // A missed KEYUP would leave the flag set, and the next press would
-  // look like a repeat instead of a gesture.
-  if AIsKeyDown and FLeftShiftDown and not PhysicallyDown then
-    FLeftShiftDown := False;
-  if AIsKeyUp then
-    FLeftShiftDown := False;
-
-  Result := TrackLeftShiftState(FLeftShiftDown, AIsKeyDown, AIsKeyUp);
-  if AIsKeyUp then
-    FLeftShiftDown := False;
-end;
-
-procedure TKbdHookManager.NoteSelectionShiftTap;
-var
-  NowTick: UInt64;
-begin
-  NowTick := GetTickCount64;
-  if (FShiftTapCount > 0) and
-     (NowTick - FShiftTapTick > LeftShiftMaxInterval) then
-    FShiftTapCount := 0;
-  Inc(FShiftTapCount);
-  FShiftTapTick := NowTick;
-end;
-
 function TKbdHookManager.IsLayoutHotkeyChord: Boolean;
 begin
   // Ctrl+Shift and Alt+Shift switch the layout in Windows; that Shift press
@@ -1406,87 +1355,24 @@ end;
 // Left Shift events are never swallowed. A swallowed press leaves Windows
 // without Shift, so the following key is typed unshifted.
 // The gesture is recognised on the release of the second tap.
-procedure TKbdHookManager.HandleSelectionLeftShift(
-  ATransition: TLeftShiftTransition);
-begin
-  // Shift+Home/arrows armed a selection. Convert it only on a full double tap.
-  case ATransition of
-    lstPressed:
-      begin
-        FShiftUsedAsModifier := IsLayoutHotkeyChord;
-        if FShiftUsedAsModifier then
-          FShiftTapCount := 0
-        else
-          NoteSelectionShiftTap;
-      end;
-    lstReleased:
-      if FShiftTapCount >= 2 then
-      begin
-        ClearShiftPressFlags;
-        HandleDoubleLeftShift;
-      end
-      else if FShiftTapCount = 0 then
-        ClearShiftPressFlags;
-  end;
-end;
-
-procedure TKbdHookManager.HandleSoloLeftShift(
-  ATransition: TLeftShiftTransition);
-begin
-  if ATransition = lstReleased then
-  begin
-    if FPendingDoubleShift then
-    begin
-      ClearShiftPressFlags;
-      HandleDoubleLeftShift;
-    end;
-    Exit;
-  end;
-  if ATransition <> lstPressed then
-    Exit;
-
-  // A fresh press does not inherit a modifier flag left by an earlier chord.
-  FShiftUsedAsModifier := False;
-  FShiftTapCount := 0;
-  FShiftTapTick := 0;
-  if not AppSettings.DoubleLeftShiftEnabled then
-    Exit;
-  if IsLayoutHotkeyChord then
-  begin
-    MarkShiftUsedAsModifier;
-    Exit;
-  end;
-  if IsDoubleLeftShift(FLastLShiftTime, GetTickCount64, LeftShiftMinInterval,
-    LeftShiftMaxInterval) then
-    FPendingDoubleShift := True;
-end;
-
 procedure TKbdHookManager.HandleLeftShiftEvent(AIsKeyDown,
   AIsKeyUp: Boolean);
 var
-  Transition: TLeftShiftTransition;
+  PhysicallyDown: Boolean;
 begin
-  Transition := ReadLeftShiftTransition(AIsKeyDown, AIsKeyUp);
-  if (Transition = lstReleased) and FShiftUsedAsModifier then
-  begin
-    // KEYUP after Shift+Home / Shift+letter is not a convert gesture.
-    ClearShiftPressFlags;
-    Exit;
-  end;
-  if IsSelectionStillArmed then
-    HandleSelectionLeftShift(Transition)
-  else
-    HandleSoloLeftShift(Transition);
+  PhysicallyDown := (GetAsyncKeyState(VK_LSHIFT) and $8000) <> 0;
+  if FLeftShift.Process(AIsKeyDown, AIsKeyUp, PhysicallyDown,
+     IsSelectionStillArmed, IsLayoutHotkeyChord,
+     AppSettings.DoubleLeftShiftEnabled, GetTickCount64,
+     LeftShiftMinInterval, LeftShiftMaxInterval) then
+    HandleDoubleLeftShift;
 end;
 
 procedure TKbdHookManager.IgnoreLeftShiftWhileDisabled(AIsKeyDown,
   AIsKeyUp: Boolean);
 begin
-  TrackLeftShiftState(FLeftShiftDown, AIsKeyDown, AIsKeyUp);
-  FPendingDoubleShift := False;
-  FShiftUsedAsModifier := False;
-  FShiftTapCount := 0;
-  FLastLShiftTime := 0;
+  TrackLeftShiftState(FLeftShift.IsDown, AIsKeyDown, AIsKeyUp);
+  FLeftShift.ClearPressFlags;
 end;
 
 { A double Left Shift where the program is switched off (an excluded
@@ -1558,11 +1444,7 @@ end;
 
 procedure TKbdHookManager.HandleDoubleRightShift;
 begin
-  FPendingDoubleRightShift := False;
-  FRightTapCount := 0;
-  FRightTapTick := 0;
-  FRightUsedAsModifier := False;
-  FLastRShiftTime := 0;
+  FRightShift.ClearPressFlags;
   TransformText(cmInvert, tdNone);
 end;
 
@@ -1623,24 +1505,12 @@ end;
 { The modifiers held down, not counting AReleasedKey: its state is not updated
   yet while the hook handles its release. }
 function HeldModifiers(AReleasedKey: Word = 0): THotkeyModifiers;
-
-  function Held(AVirtualKey: Word): Boolean;
-  begin
-    Result := (AVirtualKey <> AReleasedKey) and IsKeyHeld(AVirtualKey);
-  end;
-
 begin
-  Result := [];
-  if Held(VK_LCONTROL) or Held(VK_RCONTROL) then
-    Include(Result, hmCtrl);
-  if Held(VK_LMENU) or Held(VK_RMENU) then
-    Include(Result, hmAlt);
-  // VK_RSHIFT alone is not a reliable query, so a press also asks VK_SHIFT.
-  if Held(VK_LSHIFT) or Held(VK_RSHIFT) or
-     ((AReleasedKey = 0) and IsKeyHeld(VK_SHIFT)) then
-    Include(Result, hmShift);
-  if Held(VK_LWIN) or Held(VK_RWIN) then
-    Include(Result, hmWin);
+  Result := FilterHeldModifiers(
+    IsKeyHeld(VK_LCONTROL), IsKeyHeld(VK_RCONTROL),
+    IsKeyHeld(VK_LMENU), IsKeyHeld(VK_RMENU),
+    IsKeyHeld(VK_LSHIFT), IsKeyHeld(VK_RSHIFT), IsKeyHeld(VK_SHIFT),
+    IsKeyHeld(VK_LWIN), IsKeyHeld(VK_RWIN), AReleasedKey);
 end;
 
 { True when the event belongs to an assigned combination and must not reach the
@@ -1681,7 +1551,7 @@ begin
     Exit;
   SpoilTapGestures;
   if Hotkey.Modifiers * [hmAlt, hmWin] <> [] then
-    SendMarkedKeyPress(MenuMaskKey);
+    SendMarkedKeyPressNoRetry(MenuMaskKey);
   FHotkeyKey := AVirtualKey;
   if Action = aaPause then
     ToggleGlobalPause
@@ -1712,16 +1582,14 @@ end;
 { The modifiers of a combination are not taps of a double-press gesture. }
 procedure TKbdHookManager.SpoilTapGestures;
 begin
-  FCtrlClean := False;
-  FCtrlTapTick := 0;
-  FRCtrlClean := False;
-  if FLeftShiftDown then
-    MarkShiftUsedAsModifier;
-  if FRightShiftDown then
-    FRightUsedAsModifier := True;
-  FLastRShiftTime := 0;
-  FPendingDoubleRightShift := False;
-  FRightTapCount := 0;
+  FLeftCtrl.Spoil;
+  FRightCtrl.Spoil;
+  if FLeftShift.IsDown then
+    FLeftShift.MarkUsedAsModifier;
+  if FRightShift.IsDown then
+    FRightShift.MarkUsedAsModifier
+  else
+    FRightShift.ClearSelectionTaps;
 end;
 
 procedure TKbdHookManager.RunPendingHotkey(AReleasedKey: Word);
@@ -1758,81 +1626,20 @@ end;
 
 procedure TKbdHookManager.HandleRightShiftEvent(AIsKeyDown, AIsKeyUp: Boolean);
 var
-  Transition: TLeftShiftTransition;
   PhysicallyDown: Boolean;
 begin
   // VK_RSHIFT is not a reliable GetAsyncKeyState argument. VK_SHIFT is.
   PhysicallyDown := (GetAsyncKeyState(VK_SHIFT) and $8000) <> 0;
-  if AIsKeyDown and FRightShiftDown and not PhysicallyDown then
-    FRightShiftDown := False;
-  if AIsKeyUp then
-    FRightShiftDown := False;
-  Transition := TrackLeftShiftState(FRightShiftDown, AIsKeyDown, AIsKeyUp);
-  if AIsKeyUp then
-    FRightShiftDown := False;
-
   if not CurrentApplicationEnabled then
   begin
-    FPendingDoubleRightShift := False;
-    FRightUsedAsModifier := False;
-    FRightTapCount := 0;
-    FLastRShiftTime := 0;
+    TrackLeftShiftState(FRightShift.IsDown, AIsKeyDown, AIsKeyUp);
+    FRightShift.ClearPressFlags;
     Exit;
   end;
-
-  if (Transition = lstReleased) and FRightUsedAsModifier then
-  begin
-    FRightUsedAsModifier := False;
-    FPendingDoubleRightShift := False;
-    FLastRShiftTime := 0;
-    FRightTapCount := 0;
-    Exit;
-  end;
-
-  if IsSelectionStillArmed then
-  begin
-    if Transition = lstPressed then
-    begin
-      FRightUsedAsModifier := IsLayoutHotkeyChord;
-      if FRightUsedAsModifier then
-        FRightTapCount := 0
-      else if (FRightTapCount = 0) or
-              (GetTickCount64 - FRightTapTick > LeftShiftMaxInterval) then
-      begin
-        FRightTapCount := 1;
-        FRightTapTick := GetTickCount64;
-      end
-      else
-        Inc(FRightTapCount);
-    end
-    else if (Transition = lstReleased) and (FRightTapCount >= 2) then
-    begin
-      FRightTapCount := 0;
-      HandleDoubleRightShift;
-    end;
-    Exit;
-  end;
-
-  if Transition = lstReleased then
-  begin
-    if FPendingDoubleRightShift then
-      HandleDoubleRightShift;
-    Exit;
-  end;
-  if Transition <> lstPressed then
-    Exit;
-  FRightUsedAsModifier := False;
-  FRightTapCount := 0;
-  if IsLayoutHotkeyChord then
-  begin
-    FRightUsedAsModifier := True;
-    FLastRShiftTime := 0;
-    FPendingDoubleRightShift := False;
-    Exit;
-  end;
-  if IsDoubleLeftShift(FLastRShiftTime, GetTickCount64, LeftShiftMinInterval,
-    LeftShiftMaxInterval) then
-    FPendingDoubleRightShift := True;
+  if FRightShift.Process(AIsKeyDown, AIsKeyUp, PhysicallyDown,
+     IsSelectionStillArmed, IsLayoutHotkeyChord, True, GetTickCount64,
+     LeftShiftMinInterval, LeftShiftMaxInterval) then
+    HandleDoubleRightShift;
 end;
 
 procedure TKbdHookManager.HandleBackspace;
@@ -1968,6 +1775,12 @@ begin
     end;
     Exit;
   end;
+  if FInputBuffer.Overflowed then
+  begin
+    FInputBuffer.Clear;
+    FBackspaceRun := 0;
+    Exit;
+  end;
   if ColonEndsASingleLetter(FInputBuffer.BufferText, APunctuation) then
   begin
     FInputBuffer.Clear;
@@ -1988,6 +1801,7 @@ begin
     Item.OldWordLength := 1;
     Item.NewText := TrailingMark;
     Item.TrailingKey := Word(VKCode);
+    FConsumedDelimiterVK := Word(VKCode);
     Item.KeepLayout := True;
     LineReplaceTail(1, TrailingMark);
     SettlePendingPhrase(True);
@@ -2024,9 +1838,9 @@ begin
     if Analysis.Mark <> dmNone then
     begin
       if Analysis.NeedsSwitch then
-        ShowCaretHint(Analysis.TargetLang, DecisionNote(Analysis.Mark))
+        QueueCaretHint(Analysis.TargetLang, DecisionNote(Analysis.Mark))
       else
-        ShowCaretHint(ALang, DecisionNote(Analysis.Mark));
+        QueueCaretHint(ALang, DecisionNote(Analysis.Mark));
     end;
     if Analysis.NeedsSwitch then
     begin
@@ -2075,11 +1889,20 @@ begin
         FConsumedDelimiterVK := Word(VKCode);
       end
       else
+      begin
         Item.TrailingKey := Word(VKCode);
+        FConsumedDelimiterVK := Word(VKCode);
+      end;
       Item.TargetLang := Analysis.TargetLang;
       Item.PlaySwitchSound := Profile.SoundOnSwitch;
       if ShortExtra = 0 then
         ShortPrefix := '';
+      if Length(FLineText) >= Length(MarkerText) + ShortExtra then
+        FLastUndoOriginal := Copy(FLineText,
+          Length(FLineText) - (Length(MarkerText) + ShortExtra) + 1,
+          Length(MarkerText) + ShortExtra)
+      else
+        FLastUndoOriginal := MarkerText;
       FLastConvertedText := ShortPrefix + Analysis.ConvertedText;
       FLastConvertedLen := Length(FLastConvertedText);
       FSwitchDelimiter := DelimiterAfterSwitch(Word(VKCode), APunctuation,
@@ -2105,7 +1928,8 @@ begin
       begin
         // The word whose beginning was switched is tracked like a converted
         // word: a later double Left Shift or a rejection refers to all of it.
-        FLastTypedWord := ConvertStringSwap(MarkerText);
+        FLastTypedWord := ConvertString(MarkerText, ALang);
+        FLastUndoOriginal := FLastTypedWord;
         FLastConvertedText := MarkerText;
         FLastConvertedLen := Length(MarkerText);
         FSwitchDelimiter := DelimiterAfterSwitch(Word(VKCode), APunctuation, #0);
@@ -2196,7 +2020,10 @@ begin
     FConsumedDelimiterVK := Word(VKCode);
   end
   else
+  begin
     Item.TrailingKey := Word(VKCode);
+    FConsumedDelimiterVK := Word(VKCode);
+  end;
   LineReplaceTail(Length(AWord) + ShortExtra, ShortPrefix + AWord);
   EnqueueWork(Item);
   Result := True;
@@ -2244,65 +2071,19 @@ begin
 end;
 
 procedure TKbdHookManager.TrackCtrlTap(AIsKeyDown, AIsKeyUp: Boolean);
-var
-  Tick: UInt64;
 begin
-  Tick := GetTickCount64;
-  if AIsKeyDown then
-  begin
-    if not FCtrlDown then
-    begin
-      FCtrlDown := True;
-      FCtrlClean := True;
-      FCtrlDownTick := Tick;
-    end;
-    Exit;
-  end;
-  if not AIsKeyUp then
-    Exit;
-  FCtrlDown := False;
-  if (not FCtrlClean) or (Tick - FCtrlDownTick > CtrlTapMaxHoldMs) then
-  begin
-    FCtrlClean := False;
-    FCtrlTapTick := 0;
-    Exit;
-  end;
-  FCtrlClean := False;
-  if (FCtrlTapTick <> 0) and (Tick - FCtrlTapTick <= LeftShiftMaxInterval) then
-  begin
-    FCtrlTapTick := 0;
+  if FLeftCtrl.ProcessDoubleTap(AIsKeyDown, AIsKeyUp, GetTickCount64,
+     CtrlTapMaxHoldMs, LeftShiftMaxInterval) then
     HandleDoubleCtrl;
-  end
-  else
-    FCtrlTapTick := Tick;
 end;
 
 { A Right Ctrl press and release with no other key in between, held no longer
   than a tap, switches the layout. }
 procedure TKbdHookManager.TrackRightCtrlTap(AIsKeyDown, AIsKeyUp: Boolean);
-var
-  Tick: UInt64;
 begin
-  Tick := GetTickCount64;
-  if AIsKeyDown then
-  begin
-    if not FRCtrlDown then
-    begin
-      FRCtrlDown := True;
-      FRCtrlClean := True;
-      FRCtrlDownTick := Tick;
-    end;
-    Exit;
-  end;
-  if not AIsKeyUp then
-    Exit;
-  FRCtrlDown := False;
-  if FRCtrlClean and (Tick - FRCtrlDownTick <= CtrlTapMaxHoldMs) then
-  begin
-    FRCtrlClean := False;
+  if FRightCtrl.ProcessSingleTap(AIsKeyDown, AIsKeyUp, GetTickCount64,
+     CtrlTapMaxHoldMs) then
     HandleRightCtrlTap;
-  end;
-  FRCtrlClean := False;
 end;
 
 procedure TKbdHookManager.HandleRightCtrlTap;
@@ -2415,7 +2196,7 @@ var
 begin
   Result := False;
   if FEarlyActive or FEarlyBlocked or FGloballyPaused or
-     not AProfile.AutoSwitchEnabled then
+     FInputBuffer.Overflowed or not AProfile.AutoSwitchEnabled then
     Exit;
   Typed := FInputBuffer.BufferText;
   if (ALang <> lkEN) and (Length(Typed) = CodeFenceKeyCount) and
@@ -2537,7 +2318,26 @@ var
 begin
   if AInput.VirtualKey = VK_LSHIFT then
   begin
-    FLeftShiftDown := (AInput.Flags and KEYEVENTF_KEYUP) = 0;
+    FLeftShift.IsDown := (AInput.Flags and KEYEVENTF_KEYUP) = 0;
+    Exit;
+  end;
+  if IsRightShiftKey(AInput.VirtualKey, AInput.ScanCode) then
+  begin
+    FRightShift.IsDown := (AInput.Flags and KEYEVENTF_KEYUP) = 0;
+    Exit;
+  end;
+  if AInput.VirtualKey in [VK_CONTROL, VK_LCONTROL] then
+  begin
+    FLeftCtrl.IsDown := (AInput.Flags and KEYEVENTF_KEYUP) = 0;
+    if not FLeftCtrl.IsDown then
+      FLeftCtrl.Clean := False;
+    Exit;
+  end;
+  if AInput.VirtualKey = VK_RCONTROL then
+  begin
+    FRightCtrl.IsDown := (AInput.Flags and KEYEVENTF_KEYUP) = 0;
+    if not FRightCtrl.IsDown then
+      FRightCtrl.Clean := False;
     Exit;
   end;
   if (AInput.Flags and KEYEVENTF_KEYUP) <> 0 then
@@ -2594,6 +2394,7 @@ begin
       if FInputBuffer.IsEmpty and (FLastConvertedText <> '') then
         NoteConversionKept;
       LineAppend(KeyedWordSeparator(AInput.VirtualKey, Shifted, CurrentLang));
+      ClearEarlySwitch;
       FInputBuffer.Clear;
       FBackspaceRun := 0;
       Exit;
@@ -2651,6 +2452,10 @@ begin
   if FCapturingHotkey and IsOwnWindow(GetForegroundWindow) then
     Exit;
 
+  CurrentWindow := GetForegroundWindow;
+  if CurrentWindow <> FLastWindow then
+    FConsumedDelimiterVK := 0;
+
   Captured.VirtualKey := Word(Kbd^.vkCode);
   Captured.ScanCode := Word(Kbd^.scanCode);
   Captured.Flags := 0;
@@ -2668,15 +2473,7 @@ begin
       end;
   end;
 
-  CurrentWindow := GetForegroundWindow;
-  if CurrentWindow <> FLastWindow then
-  begin
-    FLastWindow := CurrentWindow;
-    FCurrentProcess := '';
-    FWindowContextReady := False;
-    ResetContext;
-    FPhrase := EmptyPhrase;
-  end;
+  SyncForegroundContext(CurrentWindow);
 
   IsKeyDown := (WParam = WM_KEYDOWN) or (WParam = WM_SYSKEYDOWN);
   IsKeyUp := (WParam = WM_KEYUP) or (WParam = WM_SYSKEYUP);
@@ -2700,22 +2497,20 @@ begin
     // has the single-tap layout switch.
     if Kbd^.vkCode = VK_RCONTROL then
     begin
-      FCtrlClean := False;
-      FCtrlTapTick := 0;
+      FLeftCtrl.Spoil;
       TrackRightCtrlTap(IsKeyDown, IsKeyUp);
     end
     else
     begin
       TrackCtrlTap(IsKeyDown, IsKeyUp);
-      FRCtrlClean := False;
+      FRightCtrl.Spoil;
     end;
   end
   else if IsKeyDown then
   begin
     // Any other key between the two taps spoils the gesture.
-    FCtrlClean := False;
-    FCtrlTapTick := 0;
-    FRCtrlClean := False;
+    FLeftCtrl.Spoil;
+    FRightCtrl.Spoil;
   end;
 
   if Kbd^.vkCode = VK_LSHIFT then
@@ -2742,10 +2537,10 @@ begin
   // Any other key while our tracked Shift is down = modifier chord.
   // Do not use GetAsyncKeyState here: after swallowed Shift events it can lie
   // and leave the modifier flag stuck for later double-Shift gestures.
-  if FLeftShiftDown then
+  if FLeftShift.IsDown then
     MarkShiftUsedAsModifier;
-  if FRightShiftDown then
-    FRightUsedAsModifier := True;
+  if FRightShift.IsDown then
+    FRightShift.MarkUsedAsModifier;
 
   if not CurrentApplicationEnabled then
   begin
@@ -2772,7 +2567,7 @@ begin
   end;
   if IsNavigationOrEditKey(Kbd^.vkCode) then
   begin
-    if FLeftShiftDown or ((GetAsyncKeyState(VK_SHIFT) and $8000) <> 0) or
+    if FLeftShift.IsDown or ((GetAsyncKeyState(VK_SHIFT) and $8000) <> 0) or
        ((GetAsyncKeyState(VK_LSHIFT) and $8000) <> 0) then
     begin
       // Shift+Insert pastes and Shift+arrows select: the tracked line no
@@ -2812,7 +2607,7 @@ begin
   except
     on E: Exception do
     begin
-      LogDiagnostic(dlError, deHookFailure, E.HelpContext,
+      LogDiagnostic(dlError, deHookFailure, ExceptionErrorCode(E),
         E.ClassName + ': ' + E.Message);
       Result := False;
     end;

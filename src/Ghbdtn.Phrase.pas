@@ -61,8 +61,7 @@ begin
   for I := 1 to Length(AText) do
   begin
     C := AText[I];
-    if CharInSet(C, ['a'..'z', 'A'..'Z']) or
-       ((C >= 'А') and (C <= 'я')) or (C = 'Ё') or (C = 'ё') then
+    if IsLatinLetter(C) or IsCyrillicLetter(C) then
       Exit(True);
   end;
   Result := False;
@@ -90,9 +89,13 @@ var
   I, Hits: Integer;
 begin
   // Two agreeing words add twice the unit, three or more add the cap.
-  // The bonus stays under the balanced switch margin.
+  // Once the last two words are in one language, older words in the other
+  // language stop pulling against the new language of the phrase.
   Result := 0;
   if (ALang = lkUnknown) or (AContext.Count < 2) then
+    Exit;
+  if (AContext.Languages[AContext.Count - 1] = AContext.Languages[AContext.Count - 2]) and
+     (AContext.Languages[AContext.Count - 1] <> ALang) then
     Exit;
   Hits := 0;
   for I := 0 to AContext.Count - 1 do

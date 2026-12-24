@@ -6,14 +6,32 @@ uses
   System.SysUtils,
   System.Character,
   Ghbdtn.Layout,
-  Ghbdtn.Phrase;
+  Ghbdtn.Phrase,
+  Ghbdtn.Typography;
 
 type
   THeuristicMode = (hmCautious, hmBalanced, hmAggressive);
-  TCaseMode = (cmInvert, cmUpper, cmLower, cmCapitalize);
+  TCaseMode = Ghbdtn.Typography.TCaseMode;
+  TLineFix = Ghbdtn.Typography.TLineFix;
+  TLineFixes = Ghbdtn.Typography.TLineFixes;
   TDecisionMark = (dmNone, dmLearning, dmDictionary, dmLeave);
   TNeverSwitchCallback = reference to function(const AWord: string): Boolean;
   TPreferSwitchCallback = reference to function(const AWord: string): Boolean;
+
+const
+  // Re-export enum values so callers importing only Ghbdtn.Analyzer keep compiling.
+  cmInvert = Ghbdtn.Typography.cmInvert;
+  cmUpper = Ghbdtn.Typography.cmUpper;
+  cmLower = Ghbdtn.Typography.cmLower;
+  cmCapitalize = Ghbdtn.Typography.cmCapitalize;
+  lfSpacing = Ghbdtn.Typography.lfSpacing;
+  lfLetterTypos = Ghbdtn.Typography.lfLetterTypos;
+  lfSentenceCapital = Ghbdtn.Typography.lfSentenceCapital;
+  lfDash = Ghbdtn.Typography.lfDash;
+  lfQuotes = Ghbdtn.Typography.lfQuotes;
+  lfRepeatedWord = Ghbdtn.Typography.lfRepeatedWord;
+
+type
 
   TAnalysisResult = record
     NeedsSwitch: Boolean;
@@ -93,7 +111,11 @@ type
 function DelimiterAfterSwitch(AVKCode: Word;
   APunctuation, AShownAs: Char): TSwitchDelimiter;
 function PlanSwitchUndo(const AConverted: string;
-  const ADelimiter: TSwitchDelimiter): TSwitchUndo;
+  const ADelimiter: TSwitchDelimiter): TSwitchUndo; overload;
+{ Plans an exact undo using the saved original text instead of reconstructing
+  it via non-invertible ConvertStringSwap. }
+function PlanSwitchUndo(const AOriginal, AConverted: string;
+  const ADelimiter: TSwitchDelimiter): TSwitchUndo; overload;
 function IsCaretSymbolChar(C: Char): Boolean;
 function IsEnglishQuestionMarker(const AText: string): Boolean;
 function AnalyzeSelection(const AText: string; AMode: THeuristicMode;
@@ -119,32 +141,9 @@ function NormalizeLineBreaks(const AText: string): string;
 function CaretStepCount(const AText: string): Integer;
 function TryFixInitialCapitals(const AWord: string; out AFixed: string): Boolean;
 function TryFixCapsLockWord(const AWord: string; out AFixed: string): Boolean;
-{ ALine is the text typed since the caret last moved. True when it ends with
-  a word, one space and a single mark from ", . ! ?": the space is a typo and
-  the mark belongs right after the word. ":" and ";" are left alone because
-  they open emoticons, and "." is only judged here, once the next key ends
-  the word, so ".env" and "..." are not affected. }
 function TryFixSpaceBeforeMark(const ALine: string; out AMark: Char): Boolean;
-{ True when ALine ends with a space that follows text: a further space typed
-  there is a repeat. Indentation and runs of leading spaces do not count. }
 function IsRedundantSpace(const ALine: string): Boolean;
-
-type
-  TLineFix = (lfSpacing, lfLetterTypos, lfSentenceCapital, lfDash, lfQuotes,
-    lfRepeatedWord);
-  TLineFixes = set of TLineFix;
-
-{ A one-letter slip in a word of at least five letters: two neighbouring
-  letters swapped ("првиет") or one letter doubled ("приивет"). The word is
-  corrected only when it is not in the frequency list and exactly one such
-  edit gives a word that is. Words with digits, a mixed script or capitals
-  after the first letter are never touched. }
 function TryFixLetterTypo(const AWord: string; out AFixed: string): Boolean;
-{ ALine is the text typed since the caret last moved and ADelimiter the key
-  that ends the word being typed (a space, #9 or #13). The first of the
-  enabled fixes that applies replaces the last AOldLength characters of ALine
-  with ANewText. ALearnWord is the lowercase word to keep as typed when the fix
-  is taken back, or empty. AKept says whether a word was taken back before. }
 function TryFixLineTail(const ALine: string; ADelimiter: Char;
   AFixes: TLineFixes; const AKept: TNeverSwitchCallback;
   out AOldLength: Integer; out ANewText, ALearnWord: string): Boolean;
@@ -254,35 +253,37 @@ begin
   if ACurrentLang <> lkUnknown then
     Exit(ACurrentLang);
   // The first letter says which alphabet the word is written in; keys such as
-  // "," that type Russian letters on the English layout say nothing.
+  // "," that type Russian letters on the English layout say nothing, and
+  // non-Cyrillic Unicode characters (umlauts, emoji) do not count as Russian.
   for I := 1 to Length(AText) do
-    if CharInSet(AText[I], ['a'..'z', 'A'..'Z']) then
+    if IsLatinLetter(AText[I]) then
       Exit(lkEN)
-    else if Ord(AText[I]) > 127 then
+    else if IsCyrillicLetter(AText[I]) then
       Exit(lkRU);
   Result := lkEN;
 end;
 
-{ The text of a word the layout reading is measured on: punctuation around it
-  is dropped, except the keys of the English layout that type Russian letters,
-  which may be part of the word. }
 function InnerCapitalKeyCount(const AText: string): Integer;
 var
   I: Integer;
 begin
   Result := 0;
   for I := 2 to Length(AText) do
-    if CharInSet(AText[I], [':', '<', '>', '"', '{', '}', '~']) then
+    if IsShiftedRussianLetterKey(AText[I]) then
       Inc(Result);
 end;
 
+{ The text of a word the layout reading is measured on: punctuation around it
+  is dropped, except the keys of the English layout that type Russian letters,
+  which may be part of the word. }
 function TrimToReading(const AWord: string; ALayout: TLangKind): string;
 var
   StartIdx, EndIdx: Integer;
 
   function Belongs(C: Char): Boolean;
   begin
-    Result := CharInSet(C, ['a'..'z', 'A'..'Z', '0'..'9']) or (Ord(C) > 127) or
+    Result := IsLatinLetter(C) or IsCyrillicLetter(C) or
+      CharInSet(C, ['0'..'9']) or
       ((ALayout <> lkRU) and IsRussianLetterKey(C));
   end;
 
@@ -299,12 +300,18 @@ end;
 function CleanWordString(const S: string): string;
 var
   StartIdx, EndIdx: Integer;
+
+  function IsWordChar(C: Char): Boolean;
+  begin
+    Result := IsLatinLetter(C) or IsCyrillicLetter(C) or CharInSet(C, ['0'..'9']);
+  end;
+
 begin
   StartIdx := 1;
   EndIdx := Length(S);
-  while (StartIdx <= EndIdx) and not (CharInSet(S[StartIdx], ['a'..'z', 'A'..'Z', '0'..'9']) or (Ord(S[StartIdx]) > 127)) do
+  while (StartIdx <= EndIdx) and not IsWordChar(S[StartIdx]) do
     Inc(StartIdx);
-  while (EndIdx >= StartIdx) and not (CharInSet(S[EndIdx], ['a'..'z', 'A'..'Z', '0'..'9']) or (Ord(S[EndIdx]) > 127)) do
+  while (EndIdx >= StartIdx) and not IsWordChar(S[EndIdx]) do
     Dec(EndIdx);
 
   if StartIdx <= EndIdx then
@@ -313,10 +320,39 @@ begin
     Result := S;
 end;
 
+{ Normalizes a word for the learning table. Plain English words have outer
+  punctuation stripped ("\"Example,\"" -> "example"), while Russian words typed
+  on the English layout keep edge keys that are Russian letters (";bznm",
+  "'nj", ",sk") so they do not collide with truncated keys. }
 function NormalizeAnalyzedWord(const AWord: string): string;
+var
+  HasCyrillic, HasLatin: Boolean;
+  I, KeptStart, KeptStop: Integer;
+  Clean, Core, Kept: string;
 begin
-  Result := CleanWordString(AWord).ToLower;
-  if Result = '' then
+  Clean := CleanWordString(AWord).ToLower;
+  HasCyrillic := False;
+  HasLatin := False;
+  for I := 1 to Length(AWord) do
+    if IsCyrillicLetter(AWord[I]) then
+      HasCyrillic := True
+    else if IsLatinLetter(AWord[I]) then
+      HasLatin := True;
+  if (not HasCyrillic) and HasLatin and
+     ((Clean = '') or (WordCost(Clean, lkEN) < 0)) then
+  begin
+    Core := TrimToReading(AWord, lkEN).ToLower;
+    if (Core <> '') and (Core <> Clean) then
+    begin
+      ReadAsRussianKeepingEdges(Core, KeptStart, KeptStop);
+      Kept := Copy(Core, KeptStart, KeptStop - KeptStart + 1);
+      if (Kept <> '') and (Kept <> Clean) then
+        Exit(Kept);
+    end;
+  end;
+  if Clean <> '' then
+    Result := Clean
+  else
     Result := AWord.ToLower;
 end;
 
@@ -337,7 +373,7 @@ begin
   // Shift of ; ' [ ] , . ` : the capitals Ж Э Х Ъ Б Ю Ё. A trailing "."
   // after "OK" is not one of these.
   for I := 1 to Length(AText) do
-    if CharInSet(AText[I], [':', '<', '>', '"', '{', '}', '~']) then
+    if IsShiftedRussianLetterKey(AText[I]) then
       Exit(True);
   Result := False;
 end;
@@ -372,14 +408,50 @@ var
 begin
   Body := AWord.TrimRight([';', ',']);
   if (Length(Body) = 2) and (Body[2] = '''') then
-    Exit(CharInSet(Body[1], ['a'..'z', 'A'..'Z']) and AWord.EndsWith(';'));
+    Exit(IsLatinLetter(Body[1]) and AWord.EndsWith(';'));
   if (Length(Body) < 3) or (Length(Body) > 4) or
      not CharInSet(Body[1], ['''', '"']) or (Body[Length(Body)] <> Body[1]) then
     Exit(False);
   for I := 2 to Length(Body) - 1 do
-    if not CharInSet(Body[I], ['a'..'z', 'A'..'Z']) then
+    if not IsLatinLetter(Body[I]) then
       Exit(False);
   Result := True;
+end;
+
+{ Code tokens whose non-letter suffix makes them unambiguous programming
+  names ("C++", "C#", "F#", "g++"). }
+function IsCodeSymbolToken(const AWord: string): Boolean;
+var
+  Trimmed: string;
+begin
+  Trimmed := AWord.TrimRight([',', '.', ';', ':', ')', ']', '}']);
+  Result := ((Length(Trimmed) = 3) and IsLatinLetter(Trimmed[1]) and
+      (Trimmed[2] = '+') and (Trimmed[3] = '+')) or
+    ((Length(Trimmed) = 2) and IsLatinLetter(Trimmed[1]) and
+      (Trimmed[2] = '#'));
+end;
+
+function HasProtectedPathChar(const S: string): Boolean;
+begin
+  Result := (Pos('://', S) > 0) or (Pos('@', S) > 0) or
+    (Pos('\', S) > 0) or (Pos('/', S) > 0) or
+    (Pos('_', S) > 0) or (Pos('=', S) > 0);
+end;
+
+function HasNonAsciiForeignChar(const S: string): Boolean;
+var
+  I: Integer;
+  C: Char;
+begin
+  for I := 1 to Length(S) do
+  begin
+    C := S[I];
+    if (Ord(C) > 127) and not IsCyrillicLetter(C) and
+       not ((C = #$00AB) or (C = #$00BB) or (C = #$2013) or (C = #$2014) or
+            (C = #$2116)) then
+      Exit(True);
+  end;
+  Result := False;
 end;
 
 function IsProtectedToken(const S: string): Boolean;
@@ -388,10 +460,7 @@ var
   HasLatin, HasCyrillic, AllUpper: Boolean;
   C: Char;
 begin
-  if (Pos('://', S) > 0) or (Pos('@', S) > 0) or
-     (Pos('\', S) > 0) or (Pos('/', S) > 0) or
-     (Pos('_', S) > 0) or (Pos('=', S) > 0) or
-     (Pos(':', S) > 0) then
+  if HasProtectedPathChar(S) or (Pos(':', S) > 0) then
     Exit(True);
 
   // Pointer names of code (ptr, PByte, LPtr, IntPtr).
@@ -409,9 +478,9 @@ begin
     if CharInSet(C, ['0'..'9']) then
       Exit(True);
 
-    if CharInSet(C, ['a'..'z', 'A'..'Z']) then
+    if IsLatinLetter(C) then
       HasLatin := True
-    else if ((C >= 'А') and (C <= 'я')) or (C = 'Ё') or (C = 'ё') then
+    else if IsCyrillicLetter(C) then
       HasCyrillic := True;
 
     if C.IsLetter then
@@ -439,16 +508,6 @@ function AnalyzeWord(const AWord: string; ACurrentLang: TLangKind;
 begin
   Result := AnalyzeWord(AWord, ACurrentLang, AMode, ANeverSwitch, APreferSwitch,
     UntrackedPhrase);
-end;
-
-function IsCyrillicLetter(C: Char): Boolean;
-begin
-  Result := ((C >= 'А') and (C <= 'я')) or (C = 'Ё') or (C = 'ё');
-end;
-
-function IsLatinLetter(C: Char): Boolean;
-begin
-  Result := CharInSet(C, ['a'..'z', 'A'..'Z']);
 end;
 
 { "отрtlfrnbhjdfyj": the layout changed inside the word, so its tail came out
@@ -497,7 +556,10 @@ begin
   // At least two letters of the first script and one of the other.
   if (Split < 3) or (Split > Length(AWord)) then
     Exit;
-  AFixed := Copy(AWord, 1, Split - 1) + ConvertStringSwap(Copy(AWord, Split, MaxInt));
+  if ALang = lkRU then
+    AFixed := Copy(AWord, 1, Split - 1) + ConvertString(Copy(AWord, Split, MaxInt), lkEN)
+  else
+    AFixed := Copy(AWord, 1, Split - 1) + ConvertString(Copy(AWord, Split, MaxInt), lkRU);
   if ALang = lkRU then
   begin
     Reading := ReadAsRussian(AFixed.ToLower);
@@ -513,10 +575,37 @@ begin
      (Reading.PlainCost <= Plausible * (Length(AFixed) + 1))));
 end;
 
-{ "работюьв": a Russian word with a file extension typed on the Russian layout
-  ("ю" is the period). The stem has to be a listed word so that a Russian word
-  that merely ends in such letters is left alone; the extension is converted
-  and the stem stays Russian. }
+{ A word of the frequency list whose other layout has no vowel is not a word
+  of that layout ("использовать" is "bcgjkmpjdfnm"). A learned preference
+  does not replace it. A listed Russian abbreviation and an English
+  technical term stay eligible: those readings are switched without a vowel. }
+function ListedWordHasNoSwitchReading(const ALower: string;
+  ASource: TLangKind): Boolean;
+var
+  Other: string;
+  OtherLayout: TLangKind;
+begin
+  Result := False;
+  if not (ASource in [lkRU, lkEN]) or (WordCost(ALower, ASource) < 0) then
+    Exit;
+  Other := ConvertString(ALower, ASource);
+  if ASource = lkRU then
+    OtherLayout := lkEN
+  else
+    OtherLayout := lkRU;
+  if (Length(Other) < 3) or HasVowel(Other, OtherLayout) then
+    Exit;
+  if (OtherLayout = lkRU) and (WordCost(Other, lkRU) >= 0) then
+    Exit;
+  if (OtherLayout = lkEN) and IsTechnicalTerm(Other) then
+    Exit;
+  Result := True;
+end;
+
+{ "работюьв" or "песняюмз3": a Russian word with a file extension typed on the
+  Russian layout ("ю" is the period). The stem has to be a listed word so that
+  a Russian word that merely ends in such letters is left alone; the extension
+  is converted and the stem stays Russian. }
 function TryGluedExtension(const AWord: string; out AFixed: string): Boolean;
 var
   I, Len, ExtLen: Integer;
@@ -528,7 +617,7 @@ begin
   if Len < 6 then
     Exit;
   for I := 1 to Len do
-    if not IsCyrillicLetter(AWord[I]) then
+    if not (IsCyrillicLetter(AWord[I]) or CharInSet(AWord[I], ['0'..'9'])) then
       Exit;
   if ReadAsRussian(AWord.ToLower).Listed then
     Exit;
@@ -538,12 +627,19 @@ begin
       Break;
     Tail := Copy(AWord, Len - ExtLen, ExtLen + 1);
     if (Tail[1] <> 'ю') or
-       not IsDottedExtension(ConvertStringSwap(Tail).ToLower) then
+       not IsDottedExtension(ConvertString(Tail, lkRU).ToLower) then
       Continue;
     Stem := Copy(AWord, 1, Len - ExtLen - 1);
-    if ReadAsRussian(Stem.ToLower).Listed then
+    // Stem itself must be Cyrillic letters.
+    for I := 1 to Length(Stem) do
+      if not IsCyrillicLetter(Stem[I]) then
+      begin
+        Stem := '';
+        Break;
+      end;
+    if (Stem <> '') and ReadAsRussian(Stem.ToLower).Listed then
     begin
-      AFixed := Stem + ConvertStringSwap(Tail);
+      AFixed := Stem + ConvertString(Tail, lkRU);
       Exit(True);
     end;
   end;
@@ -556,6 +652,7 @@ function AnalyzeWordCore(const AWord: string; ACurrentLang: TLangKind;
 var
   CleanW: string;
   LowerWord: string;
+  LearnKey: string;
   ReadText: string;
   ReadCased: string;
   OtherText: string;
@@ -586,9 +683,11 @@ begin
   if CleanW = '' then
     CleanW := AWord;
   LowerWord := CleanW.ToLower;
+  LearnKey := NormalizeAnalyzedWord(AWord);
   Head := 'word=' + QuoteTrace(LowerWord) + ' layout=' + LayoutToken(ACurrentLang) +
     ' mode=' + ModeToken(AMode);
-  if Assigned(ANeverSwitch) and ANeverSwitch(LowerWord) then
+  if Assigned(ANeverSwitch) and
+     (ANeverSwitch(LearnKey) or ((LearnKey <> LowerWord) and ANeverSwitch(LowerWord))) then
   begin
     Result.Mark := dmLearning;
     TraceHeuristic(Head + ' reason=never_switch switch=0');
@@ -607,14 +706,39 @@ begin
   begin
     Result.NeedsSwitch := True;
     Result.TargetLang := lkEN;
-    Result.ConvertedText := ConvertStringSwap(AWord);
+    Result.ConvertedText := ConvertString(AWord, lkRU);
     TraceHeuristic(Head + ' reason=code_fence switch=1 target=EN');
+    Exit;
+  end;
+  // Check dotted and glued file extensions (including digit extensions such
+  // as ".mp3" / "юмз3" and "песняюмз3") before IsProtectedToken rejects digits.
+  if (ACurrentLang <> lkEN) and IsDottedExtension(ConvertString(CleanW, lkRU).ToLower) then
+  begin
+    Result.Mark := dmDictionary;
+    Result.NeedsSwitch := True;
+    Result.TargetLang := lkEN;
+    Result.ConvertedText := ConvertString(AWord, lkRU);
+    TraceHeuristic(Head + ' reason=file_extension switch=1 target=EN converted=' +
+      QuoteTrace(Result.ConvertedText.ToLower));
+    Exit;
+  end;
+  if (ACurrentLang <> lkEN) and TryGluedExtension(CleanW, MixedText) then
+  begin
+    Result.Mark := dmDictionary;
+    Result.NeedsSwitch := True;
+    Result.TargetLang := lkRU;
+    Result.ConvertedText := MixedText;
+    TraceHeuristic(Head + ' reason=glued_extension switch=1 target=RU converted=' +
+      QuoteTrace(MixedText.ToLower));
     Exit;
   end;
   // ":BPYM" is "ЖИЗНЬ" and "<SK" is "БЫЛ": the capital was stripped before
   // the abbreviation check, so the key has to be seen on the original word.
-  // A colon between other letters stays protected: it is also "key:value".
-  if IsQuotedLetters(AWord) or
+  // Leading path/handle markers ("/b", "@user", "_var", "=val"), code tokens
+  // ("C++", "C#") and foreign Unicode ("über", "café", emoji) are checked on
+  // the original AWord before CleanWordString strips them.
+  if IsQuotedLetters(AWord) or IsCodeSymbolToken(AWord) or
+     HasProtectedPathChar(AWord) or HasNonAsciiForeignChar(AWord) or
      (IsProtectedToken(CleanW) and
       not (IsShortAbbreviation(CleanW) and HasShiftedLetterKey(AWord))) then
   begin
@@ -627,16 +751,19 @@ begin
   // typed among Russian words into English ("в" -> "d"). A single letter typed
   // by itself in a tracked phrase is not switched by a preference either: it is
   // as likely a Russian word ("в", "с", "к") as a Latin one, and the word that
-  // follows decides it.
-  if Assigned(APreferSwitch) and APreferSwitch(LowerWord) and
-     not (not AManual and not APhrase.Untracked and
-          (((SourceLayout = lkRU) and PhraseEndsWith(APhrase, lkRU) and
-            (Length(LowerWord) <= 2) and IsRussianFunctionWord(LowerWord)) or
-           (Length(LowerWord) = 1))) then
+  // follows decides it. A listed word is not replaced by a vowelless reading.
+  if Assigned(APreferSwitch) and
+     (APreferSwitch(LearnKey) or ((LearnKey <> LowerWord) and APreferSwitch(LowerWord))) and
+     not (not AManual and
+          ((not APhrase.Untracked and
+            (((SourceLayout = lkRU) and PhraseEndsWith(APhrase, lkRU) and
+              (Length(LowerWord) <= 2) and IsRussianFunctionWord(LowerWord)) or
+             (Length(LowerWord) = 1))) or
+           ListedWordHasNoSwitchReading(LowerWord, SourceLayout))) then
   begin
     Result.Mark := dmLearning;
     Result.NeedsSwitch := True;
-    Result.ConvertedText := ConvertStringSwap(AWord);
+    Result.ConvertedText := ConvertString(AWord, SourceLayout);
     if SourceLayout = lkEN then
       Result.TargetLang := lkRU
     else
@@ -655,14 +782,15 @@ begin
   if ShortWord = '' then
     ShortWord := CleanW;
   if (Length(ShortWord) <= 2) and (ACurrentLang <> lkRU) and
-     IsRussianFunctionWord(ConvertStringSwap(ShortWord).ToLower) then
+     IsRussianFunctionWord(ConvertString(ShortWord, lkEN).ToLower) then
   begin
-    if AManual or APhrase.Untracked or PhraseEndsWith(APhrase, lkRU) then
+    if (AManual and (APhrase.Untracked or PhraseEndsWith(APhrase, lkRU))) or
+       ((not AManual) and (APhrase.Untracked or PhraseEndsWith(APhrase, lkRU))) then
     begin
       Result.Mark := dmDictionary;
       Result.NeedsSwitch := True;
       Result.TargetLang := lkRU;
-      Result.ConvertedText := ConvertStringSwap(AWord);
+      Result.ConvertedText := ConvertString(AWord, lkEN);
       TraceHeuristic(Head + ' reason=short_layout switch=1 target=RU converted=' +
         QuoteTrace(Result.ConvertedText.ToLower));
     end
@@ -677,44 +805,22 @@ begin
     TraceHeuristic(Head + ' reason=too_short switch=0');
     Exit;
   end;
-  // "юзва" is ".pdf" typed on the Russian layout. A file extension has no
-  // vowels or letter sequences to score, so it is recognized from the list.
-  if (ACurrentLang <> lkEN) and IsDottedExtension(ConvertStringSwap(CleanW).ToLower) then
-  begin
-    Result.Mark := dmDictionary;
-    Result.NeedsSwitch := True;
-    Result.TargetLang := lkEN;
-    Result.ConvertedText := ConvertStringSwap(AWord);
-    TraceHeuristic(Head + ' reason=file_extension switch=1 target=EN converted=' +
-      QuoteTrace(Result.ConvertedText.ToLower));
-    Exit;
-  end;
-  if (ACurrentLang <> lkEN) and TryGluedExtension(CleanW, MixedText) then
-  begin
-    Result.Mark := dmDictionary;
-    Result.NeedsSwitch := True;
-    Result.TargetLang := lkRU;
-    Result.ConvertedText := MixedText;
-    TraceHeuristic(Head + ' reason=glued_extension switch=1 target=RU converted=' +
-      QuoteTrace(MixedText.ToLower));
-    Exit;
-  end;
   // "вум" is "dev" typed on the Russian layout, and "ctrl" typed as it is
   // stays put. A term whose Russian reading is a listed word ("exe" is
   // "учу") is left to the score.
   if SourceLayout = lkRU then
-    TermText := ConvertStringSwap(ReadText).ToLower
+    TermText := ConvertString(ReadText, lkRU).ToLower
   else
     TermText := ReadText;
   if IsTechnicalTerm(TermText) and
-     not ReadAsRussian(ConvertStringSwap(TermText)).Listed then
+     not ReadAsRussian(ConvertString(TermText, lkEN)).Listed then
   begin
     if SourceLayout = lkRU then
     begin
       Result.Mark := dmDictionary;
       Result.NeedsSwitch := True;
       Result.TargetLang := lkEN;
-      Result.ConvertedText := ConvertStringSwap(AWord);
+      Result.ConvertedText := ConvertString(AWord, lkRU);
       TraceHeuristic(Head + ' reason=technical_term switch=1 target=EN converted=' +
         QuoteTrace(Result.ConvertedText.ToLower));
     end
@@ -726,8 +832,8 @@ begin
     Exit;
   end;
 
-  Converted := ConvertStringSwap(AWord);
-  OtherText := ConvertStringSwap(ReadText).ToLower;
+  Converted := ConvertString(AWord, SourceLayout);
+  OtherText := ConvertString(ReadText, SourceLayout).ToLower;
   if SourceLayout = lkEN then
   begin
     OtherLayout := lkRU;
@@ -807,18 +913,18 @@ begin
     Result.TargetLang := OtherLayout;
     Result.ConvertedText := Converted;
     if (SourceLayout = lkEN) and
-       ((KeptStart > 1) or (KeptStop < Length(ReadText))) then
+       ((KeptStart > 1) or (KeptStop < Length(ReadCased))) then
     begin
       // The edge keys read as punctuation stay as typed.
       Offset := Pos(ReadCased, AWord) - 1;
       Result.ConvertedText :=
-        ConvertStringSwap(Copy(AWord, 1, Offset)) +
+        ConvertString(Copy(AWord, 1, Offset), lkEN) +
         Copy(AWord, Offset + 1, KeptStart - 1) +
-        ConvertStringSwap(Copy(AWord, Offset + KeptStart,
-          KeptStop - KeptStart + 1)) +
-        Copy(AWord, Offset + KeptStop + 1, Length(ReadText) - KeptStop) +
-        ConvertStringSwap(Copy(AWord, Offset + Length(ReadText) + 1,
-          MaxInt));
+        ConvertString(Copy(AWord, Offset + KeptStart,
+          KeptStop - KeptStart + 1), lkEN) +
+        Copy(AWord, Offset + KeptStop + 1, Length(ReadCased) - KeptStop) +
+        ConvertString(Copy(AWord, Offset + Length(ReadCased) + 1,
+          MaxInt), lkEN);
     end;
     if Other.Listed then
       Result.Mark := dmDictionary;
@@ -852,19 +958,16 @@ end;
 function IsPlainLayoutLetters(const AText: string; ALayout: TLangKind): Boolean;
 var
   I: Integer;
-  C: Char;
 begin
   Result := AText <> '';
   for I := 1 to Length(AText) do
   begin
-    C := AText[I];
     if ALayout = lkEN then
     begin
-      if not CharInSet(C, ['a'..'z', 'A'..'Z']) then
+      if not IsLatinLetter(AText[I]) then
         Exit(False);
     end
-    else if not (((C >= 'а') and (C <= 'я')) or
-      ((C >= 'А') and (C <= 'Я'))) then
+    else if not IsCyrillicLetter(AText[I]) then
       Exit(False);
   end;
 end;
@@ -879,7 +982,7 @@ begin
   if AWordEnd < 1 then
     Exit;
   I := AWordEnd;
-  while (I >= 1) and CharInSet(AHead[I], ['a'..'z', 'A'..'Z']) do
+  while (I >= 1) and IsLatinLetter(AHead[I]) do
     Dec(I);
   if (AWordEnd - I < 1) or (AWordEnd - I > 2) then
     Exit;
@@ -887,7 +990,7 @@ begin
     '!', '?', '(', '"']) then
     Exit;
   AWord := Copy(AHead, I + 1, AWordEnd - I);
-  Result := IsRussianFunctionWord(ConvertStringSwap(AWord).ToLower);
+  Result := IsRussianFunctionWord(ConvertString(AWord, lkEN).ToLower);
   if not Result then
     AWord := '';
 end;
@@ -922,11 +1025,14 @@ begin
     Result.Key := AVKCode;
 end;
 
-function PlanSwitchUndo(const AConverted: string;
+function PlanSwitchUndo(const AOriginal, AConverted: string;
   const ADelimiter: TSwitchDelimiter): TSwitchUndo;
 begin
   Result.EraseCount := Length(AConverted);
-  Result.NewText := ConvertStringSwap(AConverted);
+  if AOriginal <> '' then
+    Result.NewText := AOriginal
+  else
+    Result.NewText := ConvertStringSwap(AConverted);
   Result.TrailingKey := ADelimiter.Key;
   Result.LineOld := AConverted;
   Result.LineNew := Result.NewText;
@@ -949,6 +1055,12 @@ begin
     Result.LineOld := '';
     Result.LineNew := '';
   end;
+end;
+
+function PlanSwitchUndo(const AConverted: string;
+  const ADelimiter: TSwitchDelimiter): TSwitchUndo;
+begin
+  Result := PlanSwitchUndo('', AConverted, ADelimiter);
 end;
 
 function LineEndsWithQuestionBefore(const ALine: string;
@@ -1012,7 +1124,7 @@ begin
   // "ctr" may still become "ctrl"; the whole word decides.
   if (ACurrentLang = lkEN) and HasTechnicalTermWithPrefix(Lower) then
     Exit;
-  OtherText := ConvertStringSwap(Lower);
+  OtherText := ConvertString(Lower, ACurrentLang);
   if not IsPlainLayoutLetters(OtherText, OtherLayout) or
      not HasVowel(OtherText, OtherLayout) or
      HasWordWithPrefix(Lower, ACurrentLang) or
@@ -1025,7 +1137,7 @@ begin
   begin
     Result.NeedsSwitch := True;
     Result.TargetLang := OtherLayout;
-    Result.ConvertedText := ConvertStringSwap(APrefix);
+    Result.ConvertedText := ConvertString(APrefix, ACurrentLang);
   end;
   Head := 'prefix=' + QuoteTrace(Lower) + ' layout=' + LayoutToken(ACurrentLang) +
     ' mode=' + ModeToken(AMode);
@@ -1047,7 +1159,7 @@ begin
   Letters := 0;
   for I := 1 to Length(AText) - 1 do
   begin
-    if not CharInSet(AText[I], ['a'..'z', 'A'..'Z']) then
+    if not IsLatinLetter(AText[I]) then
       Exit;
     Inc(Letters);
   end;
@@ -1057,13 +1169,8 @@ end;
 function AnalyzeSelection(const AText: string; AMode: THeuristicMode;
   const ANeverSwitch: TNeverSwitchCallback): TAnalysisResult;
 var
-  I: Integer;
-  StartIdx: Integer;
-  Token: string;
-  TokenResult: TAnalysisResult;
-  Lang: TLangKind;
-  AnyNeeds: Boolean;
-  Target: TLangKind;
+  Converted: string;
+  I, Latin, Cyrillic: Integer;
 begin
   Result.NeedsSwitch := False;
   Result.TargetLang := lkUnknown;
@@ -1071,46 +1178,22 @@ begin
   Result.Mark := dmNone;
   if Trim(AText) = '' then
     Exit;
-
-  AnyNeeds := False;
-  Target := lkUnknown;
-  I := 1;
-  while I <= Length(AText) do
-  begin
-    while (I <= Length(AText)) and CharInSet(AText[I], [' ', #9, #10, #13]) do
-      Inc(I);
-    if I > Length(AText) then
-      Break;
-    StartIdx := I;
-    while (I <= Length(AText)) and
-          not CharInSet(AText[I], [' ', #9, #10, #13]) do
-      Inc(I);
-    Token := Copy(AText, StartIdx, I - StartIdx);
-    if Length(Token) < 2 then
-      Continue;
-    Lang := TypedLayout(Token, lkUnknown);
-    TokenResult := AnalyzeWord(Token, Lang, AMode, ANeverSwitch);
-    if TokenResult.NeedsSwitch then
-    begin
-      AnyNeeds := True;
-      if Target = lkUnknown then
-        Target := TokenResult.TargetLang;
-    end;
-  end;
-
-  if not AnyNeeds then
-  begin
-    // Whole selection as one token (phrases without spaces still handled).
-    Lang := TypedLayout(AText, lkUnknown);
-    Result := AnalyzeWord(AText, Lang, AMode, ANeverSwitch);
-    if Result.NeedsSwitch then
-      Result.ConvertedText := ConvertStringSwap(AText);
+  Converted := ConvertSelectionSmart(AText, AMode, ANeverSwitch, nil);
+  if (Converted = '') or (Converted = AText) then
     Exit;
-  end;
-
+  Latin := 0;
+  Cyrillic := 0;
+  for I := 1 to Length(Converted) do
+    if IsLatinLetter(Converted[I]) then
+      Inc(Latin)
+    else if IsCyrillicLetter(Converted[I]) then
+      Inc(Cyrillic);
   Result.NeedsSwitch := True;
-  Result.TargetLang := Target;
-  Result.ConvertedText := ConvertStringSwap(AText);
+  Result.ConvertedText := Converted;
+  if Cyrillic >= Latin then
+    Result.TargetLang := lkRU
+  else
+    Result.TargetLang := lkEN;
 end;
 
 function ConvertSelectionSmart(const AText: string; AMode: THeuristicMode;
@@ -1137,46 +1220,159 @@ begin
       Exit(False);
 end;
 
+type
+  TTokenSlice = record
+    IsSpace: Boolean;
+    Text: string;
+    Output: string;
+    FinalLang: TLangKind;
+    PendingShort: Boolean;
+  end;
+
+function EffectiveTokenLang(const AText: string; ADefault: TLangKind): TLangKind;
+var
+  I, Latin, Cyrillic: Integer;
+begin
+  Latin := 0;
+  Cyrillic := 0;
+  for I := 1 to Length(AText) do
+    if IsLatinLetter(AText[I]) then
+      Inc(Latin)
+    else if IsCyrillicLetter(AText[I]) then
+      Inc(Cyrillic);
+  if (Latin = 0) and (Cyrillic = 0) then
+    Exit(ADefault);
+  if Cyrillic >= Latin then
+    Result := lkRU
+  else
+    Result := lkEN;
+end;
+
+{ Two-pass token converter: first resolves full words and tracks their language,
+  then resolves short 1-2 letter English-layout tokens using neighboring words
+  so "d ljvt" -> "в доме" while "plan b", "Python vs Delphi" and "100 kb" stay
+  English. }
 function ConvertTokens(const AText: string; AMode: THeuristicMode;
   const ANeverSwitch: TNeverSwitchCallback;
   const APreferSwitch: TPreferSwitchCallback; AManual: Boolean): string;
 var
-  I, StartIdx: Integer;
-  Token: string;
-  Lang: TLangKind;
+  Tokens: TArray<TTokenSlice>;
+  Count, I, StartIdx, J: Integer;
+  Token, ShortCheck: string;
+  Lang, NeighborLang: TLangKind;
   Analysis: TAnalysisResult;
+  Phrase: TPhraseContext;
+  Builder: TStringBuilder;
+
+  procedure PushToken(AIsSpace: Boolean; const ASlice: string);
+  begin
+    if Count = Length(Tokens) then
+      SetLength(Tokens, Max(16, Length(Tokens) * 2));
+    Tokens[Count].IsSpace := AIsSpace;
+    Tokens[Count].Text := ASlice;
+    Tokens[Count].Output := ASlice;
+    Tokens[Count].FinalLang := lkUnknown;
+    Tokens[Count].PendingShort := False;
+    Inc(Count);
+  end;
+
 begin
-  Result := '';
   if AText = '' then
-    Exit;
+    Exit('');
+  Count := 0;
+  SetLength(Tokens, 0);
   I := 1;
   while I <= Length(AText) do
   begin
     if CharInSet(AText[I], [' ', #9, #10, #13]) then
     begin
-      Result := Result + AText[I];
-      Inc(I);
-      Continue;
+      StartIdx := I;
+      while (I <= Length(AText)) and CharInSet(AText[I], [' ', #9, #10, #13]) do
+        Inc(I);
+      PushToken(True, Copy(AText, StartIdx, I - StartIdx));
+    end
+    else
+    begin
+      StartIdx := I;
+      while (I <= Length(AText)) and
+            not CharInSet(AText[I], [' ', #9, #10, #13]) do
+        Inc(I);
+      PushToken(False, Copy(AText, StartIdx, I - StartIdx));
     end;
-    StartIdx := I;
-    while (I <= Length(AText)) and
-          not CharInSet(AText[I], [' ', #9, #10, #13]) do
-      Inc(I);
-    Token := Copy(AText, StartIdx, I - StartIdx);
-    if Token = '' then
+  end;
+
+  // Pass 1: resolve everything except ambiguous 1-2 letter English-layout
+  // Russian function words ("b", "vs", "d", "kb").
+  for I := 0 to Count - 1 do
+  begin
+    if Tokens[I].IsSpace then
       Continue;
+    Token := Tokens[I].Text;
     if AManual and IsSymbolRun(Token) then
     begin
-      Result := Result + ConvertStringSwap(Token);
+      Tokens[I].Output := ConvertStringSwap(Token);
       Continue;
     end;
     Lang := TypedLayout(Token, lkUnknown);
+    ShortCheck := TrimToReading(Token, lkEN);
+    if (Lang = lkEN) and (Length(ShortCheck) >= 1) and (Length(ShortCheck) <= 2) and
+       not IsCodeSymbolToken(Token) and not HasProtectedPathChar(Token) and
+       IsRussianFunctionWord(ConvertString(ShortCheck, lkEN).ToLower) then
+    begin
+      Tokens[I].PendingShort := True;
+      Continue;
+    end;
     Analysis := AnalyzeWordCore(Token, Lang, AMode, ANeverSwitch,
-      APreferSwitch, UntrackedPhrase, AManual);
+      APreferSwitch, EmptyPhrase, AManual);
     if Analysis.NeedsSwitch and (Analysis.ConvertedText <> '') then
-      Result := Result + Analysis.ConvertedText
+    begin
+      Tokens[I].Output := Analysis.ConvertedText;
+      Tokens[I].FinalLang := Analysis.TargetLang;
+    end
     else
-      Result := Result + Token;
+      Tokens[I].FinalLang := EffectiveTokenLang(Token, lkUnknown);
+  end;
+
+  // Pass 2: resolve short words using the nearest resolved neighbor language.
+  for I := 0 to Count - 1 do
+  begin
+    if not Tokens[I].PendingShort then
+      Continue;
+    NeighborLang := lkUnknown;
+    for J := I - 1 downto 0 do
+      if (not Tokens[J].IsSpace) and (Tokens[J].FinalLang <> lkUnknown) then
+      begin
+        NeighborLang := Tokens[J].FinalLang;
+        Break;
+      end;
+    if NeighborLang = lkUnknown then
+      for J := I + 1 to Count - 1 do
+        if (not Tokens[J].IsSpace) and (Tokens[J].FinalLang <> lkUnknown) then
+        begin
+          NeighborLang := Tokens[J].FinalLang;
+          Break;
+        end;
+    Phrase := EmptyPhrase;
+    if NeighborLang <> lkUnknown then
+      RememberPhraseLanguage(Phrase, NeighborLang);
+    Analysis := AnalyzeWordCore(Tokens[I].Text, lkEN, AMode, ANeverSwitch,
+      APreferSwitch, Phrase, AManual);
+    if Analysis.NeedsSwitch and (Analysis.ConvertedText <> '') then
+    begin
+      Tokens[I].Output := Analysis.ConvertedText;
+      Tokens[I].FinalLang := Analysis.TargetLang;
+    end
+    else
+      Tokens[I].FinalLang := lkEN;
+  end;
+
+  Builder := TStringBuilder.Create(Length(AText));
+  try
+    for I := 0 to Count - 1 do
+      Builder.Append(Tokens[I].Output);
+    Result := Builder.ToString;
+  finally
+    Builder.Free;
   end;
 end;
 
@@ -1198,9 +1394,9 @@ begin
   for I := 1 to Length(AText) do
   begin
     C := AText[I];
-    if CharInSet(C, ['a'..'z', 'A'..'Z']) then
+    if IsLatinLetter(C) then
       Latin := True
-    else if ((C >= 'А') and (C <= 'я')) or (C = 'Ё') or (C = 'ё') then
+    else if IsCyrillicLetter(C) then
       Cyrillic := True;
     if Latin and Cyrillic then
       Exit(True);
@@ -1239,17 +1435,15 @@ begin
     Result := ConvertTokens(AText, AMode, ANeverSwitch, APreferSwitch, True);
 end;
 
-function IsPlainLetter(C: Char): Boolean;
+function IsPlainLetter(C: Char): Boolean; inline;
 begin
-  Result := CharInSet(C, ['a'..'z', 'A'..'Z']) or
-    ((C >= 'А') and (C <= 'я')) or (C = 'Ё') or (C = 'ё');
+  Result := IsLatinLetter(C) or IsCyrillicLetter(C);
 end;
 
-function IsCaretWordChar(C: Char): Boolean;
+function IsCaretWordChar(C: Char): Boolean; inline;
 begin
   Result := IsPlainLetter(C) or IsRussianLetterKey(C);
 end;
-
 
 function TryWordAtCaret(const AText: string; ACaret: Integer;
   out AStart, AEnd: Integer): Boolean;
@@ -1257,8 +1451,8 @@ var
   Seed, BlobStart, BlobEnd, PlainStart, PlainEnd: Integer;
   Blob: string;
   Analysis: TAnalysisResult;
-  Reading: TReading;
-  KeptStart, KeptStop: Integer;
+  KeptStart, KeptStop, EdgeStart, EdgeStop: Integer;
+  Typed: TReading;
 
   function PlainRun: Boolean;
   begin
@@ -1328,13 +1522,38 @@ begin
   Analysis := AnalyzeWord(Blob, TypedLayout(Blob, lkUnknown));
   if Analysis.NeedsSwitch and (Analysis.TargetLang = lkRU) then
   begin
-    Reading := ReadAsRussianKeepingEdges(Blob.ToLower, KeptStart, KeptStop);
-    if Reading.Valid and (KeptStop >= KeptStart) then
+    // Determine the converted span directly from Analysis.ConvertedText vs Blob
+    // instead of running ReadAsRussianKeepingEdges a second time.
+    if Length(Analysis.ConvertedText) = Length(Blob) then
     begin
-      AStart := BlobStart + KeptStart - 2;
-      AEnd := BlobStart + KeptStop - 1;
-      if (AEnd > AStart) and (ACaret >= AStart) and (ACaret <= AEnd) then
-        Exit(True);
+      EdgeStart := 1;
+      EdgeStop := Length(Blob);
+      while (EdgeStart <= EdgeStop) and
+            IsRussianLetterKey(Blob[EdgeStart]) and
+            (Analysis.ConvertedText[EdgeStart] = Blob[EdgeStart]) do
+        Inc(EdgeStart);
+      while (EdgeStop >= EdgeStart) and
+            IsRussianLetterKey(Blob[EdgeStop]) and
+            (Analysis.ConvertedText[EdgeStop] = Blob[EdgeStop]) do
+        Dec(EdgeStop);
+      if EdgeStop >= EdgeStart then
+      begin
+        AStart := BlobStart + EdgeStart - 2;
+        AEnd := BlobStart + EdgeStop - 1;
+        if (AEnd > AStart) and (ACaret >= AStart) and (ACaret <= AEnd) then
+          Exit(True);
+      end;
+    end
+    else
+    begin
+      Typed := ReadAsRussianKeepingEdges(Blob.ToLower, KeptStart, KeptStop);
+      if Typed.Valid and (KeptStop >= KeptStart) then
+      begin
+        AStart := BlobStart + KeptStart - 2;
+        AEnd := BlobStart + KeptStop - 1;
+        if (AEnd > AStart) and (ACaret >= AStart) and (ACaret <= AEnd) then
+          Exit(True);
+      end;
     end;
   end;
   Result := PlainRun;
@@ -1364,415 +1583,56 @@ begin
 end;
 
 function TryFixInitialCapitals(const AWord: string; out AFixed: string): Boolean;
-var
-  I: Integer;
-  C: Char;
-  Latin, Cyrillic: Boolean;
 begin
-  AFixed := AWord;
-  Result := False;
-  // "ТОлько": two capitals followed only by lowercase letters. A longer run
-  // of capitals or a later capital is an acronym or a CamelCase name.
-  if Length(AWord) < 4 then
-    Exit;
-  Latin := False;
-  Cyrillic := False;
-  for I := 1 to Length(AWord) do
-  begin
-    C := AWord[I];
-    if CharInSet(C, ['a'..'z', 'A'..'Z']) then
-      Latin := True
-    else if ((C >= 'А') and (C <= 'я')) or (C = 'Ё') or (C = 'ё') then
-      Cyrillic := True
-    else
-      Exit;
-    if (I <= 2) and not C.IsUpper then
-      Exit;
-    if (I > 2) and not C.IsLower then
-      Exit;
-  end;
-  if Latin = Cyrillic then
-    Exit;
-  AFixed := AWord[1] + AWord.Substring(1).ToLower;
-  // Latin identifiers such as TForm or IUnknown have the same shape, so
-  // Latin words are corrected only when they are common English words.
-  if Latin and not IsCommonEnglishWord(AFixed.ToLower) then
-  begin
-    AFixed := AWord;
-    Exit;
-  end;
-  Result := True;
+  Result := Ghbdtn.Typography.TryFixInitialCapitals(AWord, AFixed);
 end;
 
 function TryFixCapsLockWord(const AWord: string; out AFixed: string): Boolean;
-var
-  I: Integer;
-  C: Char;
-  Latin, Cyrillic: Boolean;
 begin
-  AFixed := AWord;
-  Result := False;
-  // "пРИВЕТ": a lowercase first letter followed only by capitals is what a
-  // word typed with Caps Lock on looks like when the first letter was shifted.
-  if Length(AWord) < 4 then
-    Exit;
-  Latin := False;
-  Cyrillic := False;
-  for I := 1 to Length(AWord) do
-  begin
-    C := AWord[I];
-    if CharInSet(C, ['a'..'z', 'A'..'Z']) then
-      Latin := True
-    else if ((C >= 'А') and (C <= 'я')) or (C = 'Ё') or (C = 'ё') then
-      Cyrillic := True
-    else
-      Exit;
-    if (I = 1) and not C.IsLower then
-      Exit;
-    if (I > 1) and not C.IsUpper then
-      Exit;
-  end;
-  if Latin = Cyrillic then
-    Exit;
-  AFixed := AWord[1].ToUpper + AWord.Substring(1).ToLower;
-  Result := True;
+  Result := Ghbdtn.Typography.TryFixCapsLockWord(AWord, AFixed);
 end;
 
 function TryFixSpaceBeforeMark(const ALine: string; out AMark: Char): Boolean;
-var
-  N: Integer;
-  Host: Char;
 begin
-  AMark := #0;
-  Result := False;
-  N := Length(ALine);
-  if N < 3 then
-    Exit;
-  if not CharInSet(ALine[N], [',', '.', '!', '?']) or (ALine[N - 1] <> ' ') then
-    Exit;
-  Host := ALine[N - 2];
-  // A letter, a closing bracket or a closing guillemet; digits are left alone
-  // because "1 , 2" and "3 . 5" are not prose.
-  if not (Host.IsLetter or (Host = ')') or (Host = #$00BB)) then
-    Exit;
-  AMark := ALine[N];
-  Result := True;
+  Result := Ghbdtn.Typography.TryFixSpaceBeforeMark(ALine, AMark);
 end;
 
 function IsRedundantSpace(const ALine: string): Boolean;
-var
-  N: Integer;
 begin
-  N := Length(ALine);
-  Result := (N >= 2) and (ALine[N] = ' ') and (ALine[N - 1] > ' ');
+  Result := Ghbdtn.Typography.IsRedundantSpace(ALine);
 end;
 
 function TryFixLetterTypo(const AWord: string; out AFixed: string): Boolean;
-var
-  Lang: TLangKind;
-  Lower, Candidate, Found: string;
-  I, Hits: Integer;
-  C: Char;
-
-  procedure Consider(const ACandidate: string);
-  begin
-    if WordCost(ACandidate, Lang) < 0 then
-      Exit;
-    if Found = '' then
-    begin
-      Found := ACandidate;
-      Hits := 1;
-    end
-    else if ACandidate <> Found then
-      Inc(Hits);
-  end;
-
 begin
-  AFixed := AWord;
-  Result := False;
-  if Length(AWord) < 5 then
-    Exit;
-  if IsCyrillicLetter(AWord[1]) then
-    Lang := lkRU
-  else if IsLatinLetter(AWord[1]) then
-    Lang := lkEN
-  else
-    Exit;
-  for I := 1 to Length(AWord) do
-  begin
-    C := AWord[I];
-    if (Lang = lkRU) and not IsCyrillicLetter(C) then
-      Exit;
-    if (Lang = lkEN) and not IsLatinLetter(C) then
-      Exit;
-    if (I > 1) and not C.IsLower then
-      Exit;
-  end;
-  Lower := AWord.ToLower;
-  if WordCost(Lower, Lang) >= 0 then
-    Exit;
-  Found := '';
-  Hits := 0;
-  for I := 1 to Length(Lower) - 1 do
-    if Lower[I] <> Lower[I + 1] then
-    begin
-      Candidate := Lower;
-      Candidate[I] := Lower[I + 1];
-      Candidate[I + 1] := Lower[I];
-      Consider(Candidate);
-    end
-    else
-      Consider(Copy(Lower, 1, I) + Copy(Lower, I + 2, MaxInt));
-  if Hits <> 1 then
-    Exit;
-  AFixed := Found;
-  if AWord[1].IsUpper then
-    AFixed[1] := AFixed[1].ToUpper;
-  Result := True;
-end;
-
-const
-  // Longest quoted text turned into guillemets; a longer span is more likely
-  // two unrelated quotes than one pair.
-  MaxQuoteSpan = 80;
-  // Words that end in a period without ending a sentence.
-  Abbreviations =
-    ' т д е г ул им см рис напр руб коп стр тыс млн mr mrs ms dr etc vs ';
-  // Words that are written twice in a row on purpose.
-  DoubledWords =
-    ' что как ну да нет очень так вот пока тише бей ха ага that had very bye no yes ha ';
-
-function IsLineSpace(C: Char): Boolean;
-begin
-  Result := CharInSet(C, [' ', #9, #10, #13]);
-end;
-
-function LastTokenStart(const ALine: string): Integer;
-begin
-  Result := Length(ALine);
-  while (Result > 0) and not IsLineSpace(ALine[Result]) do
-    Dec(Result);
-  Inc(Result);
-end;
-
-function IsAllLetters(const AText: string): Boolean;
-var
-  I: Integer;
-begin
-  Result := AText <> '';
-  for I := 1 to Length(AText) do
-    if not AText[I].IsLetter then
-      Exit(False);
-end;
-
-{ The token starting at ATokStart opens a sentence: a period, "!" or "?"
-  and a space come before it. A period after an abbreviation, an initial, a
-  number or another period does not end a sentence. }
-function IsSentenceStart(const ALine: string; ATokStart: Integer): Boolean;
-var
-  I, J: Integer;
-  Prev: string;
-begin
-  Result := False;
-  I := ATokStart - 1;
-  if (I < 1) or (ALine[I] <> ' ') then
-    Exit;
-  while (I > 0) and (ALine[I] = ' ') do
-    Dec(I);
-  if (I < 1) or not CharInSet(ALine[I], ['.', '!', '?']) then
-    Exit;
-  if ALine[I] <> '.' then
-    Exit(True);
-  if (I < 2) or (ALine[I - 1] = '.') or ALine[I - 1].IsDigit then
-    Exit;
-  J := I - 1;
-  while (J > 0) and ALine[J].IsLetter do
-    Dec(J);
-  if (J > 0) and (ALine[J] = '.') then
-    Exit;
-  Prev := Copy(ALine, J + 1, I - 1 - J).ToLower;
-  Result := (Length(Prev) >= 2) and (Pos(' ' + Prev + ' ', Abbreviations) = 0);
+  Result := Ghbdtn.Typography.TryFixLetterTypo(AWord, AFixed);
 end;
 
 function TryFixLineTail(const ALine: string; ADelimiter: Char;
   AFixes: TLineFixes; const AKept: TNeverSwitchCallback;
   out AOldLength: Integer; out ANewText, ALearnWord: string): Boolean;
 var
-  N, TokStart, CoreStart, CoreEnd, E, O, I, P: Integer;
-  Mark: Char;
-  Token, Core, Fixed, Trail, Prev: string;
-
-  function Done(AOld: Integer; const ANew: string): Boolean;
-  begin
-    AOldLength := AOld;
-    ANewText := ANew;
-    Result := True;
-  end;
-
-  function IsKept(const AWord: string): Boolean;
-  begin
-    Result := Assigned(AKept) and AKept(AWord.ToLower);
-  end;
-
+  Kept: TWordKeptCallback;
 begin
-  AOldLength := 0;
-  ANewText := '';
-  ALearnWord := '';
-  Result := False;
-  N := Length(ALine);
-  if N = 0 then
-    Exit;
-  TokStart := LastTokenStart(ALine);
-  Token := Copy(ALine, TokStart, MaxInt);
-
-  if lfSpacing in AFixes then
-  begin
-    if TryFixSpaceBeforeMark(ALine, Mark) then
-      Exit(Done(2, Mark));
-    if (N >= 3) and (ALine[N] = ')') and (ALine[N - 1] = ' ') and
-       ALine[N - 2].IsLetterOrDigit then
-      Exit(Done(2, ')'));
-    if (N >= 3) and (ALine[N] = ',') and (ALine[N - 1] = ',') and
-       (ALine[N - 2].IsLetterOrDigit or (ALine[N - 2] = ')')) then
-      Exit(Done(2, ','));
-    // "( word" -> "(word"; a bracket glued to a name is a call, not prose.
-    if (TokStart > 2) and (TokStart <= N) and (ALine[TokStart - 1] = ' ') and
-       (ALine[TokStart - 2] = '(') and
-       ((TokStart = 3) or IsLineSpace(ALine[TokStart - 3])) then
-      Exit(Done(N - TokStart + 3, '(' + Token));
-    // "слово,слово" typed in Russian: a space follows the comma.
-    P := Pos(',', Token);
-    if (P > 1) and (P < Length(Token)) and (Pos(',', Token, P + 1) = 0) and
-       IsCyrillicLetter(Token[P - 1]) and IsCyrillicLetter(Token[P + 1]) then
-    begin
-      Fixed := Token;
-      Insert(' ', Fixed, P + 1);
-      Exit(Done(Length(Token), Fixed));
-    end;
-  end;
-
-  if (lfDash in AFixes) and (ADelimiter = ' ') and (N >= 3) and
-     (ALine[N] = '-') and (ALine[N - 1] = ' ') and
-     (ALine[N - 2].IsLetterOrDigit or (ALine[N - 2] = ')') or
-      (ALine[N - 2] = #$00BB)) then
-    Exit(Done(1, #$2013));
-
-  if lfQuotes in AFixes then
-  begin
-    E := N;
-    Trail := '';
-    if CharInSet(ALine[E], [',', '.', '!', '?', ';', ':']) then
-    begin
-      Trail := ALine[E];
-      Dec(E);
-    end;
-    if (E > 2) and (ALine[E] = '"') then
-    begin
-      O := E - 1;
-      while (O > 0) and (ALine[O] <> '"') do
-        Dec(O);
-      if (O > 0) and (E - O > 1) and (E - O <= MaxQuoteSpan) and
-         ((O = 1) or CharInSet(ALine[O - 1], [' ', #9, '(', '['])) and
-         (ALine[O + 1] > ' ') and (ALine[E - 1] > ' ') then
-        Exit(Done(N - O + 1,
-          #$00AB + Copy(ALine, O + 1, E - O - 1) + #$00BB + Trail));
-    end;
-  end;
-
-  if (lfRepeatedWord in AFixes) and (TokStart > 1) and (TokStart <= N) and
-     (ALine[TokStart - 1] = ' ') and (Length(Token) >= 2) and
-     IsAllLetters(Token) then
-  begin
-    I := TokStart - 2;
-    while (I > 0) and not IsLineSpace(ALine[I]) do
-      Dec(I);
-    Prev := Copy(ALine, I + 1, TokStart - 2 - I);
-    if (Prev.ToLower = Token.ToLower) and
-       (Pos(' ' + Token.ToLower + ' ', DoubledWords) = 0) then
-      Exit(Done(Length(Token) + 1, ''));
-  end;
-
-  if AFixes * [lfLetterTypos, lfSentenceCapital] <> [] then
-  begin
-    CoreStart := TokStart;
-    while (CoreStart <= N) and
-          ((ALine[CoreStart] = #$00AB) or
-           CharInSet(ALine[CoreStart], ['(', '[', '"'])) do
-      Inc(CoreStart);
-    CoreEnd := N;
-    while (CoreEnd >= CoreStart) and
-          ((ALine[CoreEnd] = #$00BB) or
-           CharInSet(ALine[CoreEnd],
-             [',', '.', '!', '?', ';', ':', ')', ']', '"'])) do
-      Dec(CoreEnd);
-    if CoreEnd < CoreStart then
-      Exit;
-    Core := Copy(ALine, CoreStart, CoreEnd - CoreStart + 1);
-    Trail := Copy(ALine, CoreEnd + 1, MaxInt);
-    Fixed := Core;
-    if (lfLetterTypos in AFixes) and not IsKept(Core) and
-       TryFixLetterTypo(Core, Prev) then
-      Fixed := Prev;
-    if (lfSentenceCapital in AFixes) and IsAllLetters(Fixed) and
-       Fixed[1].IsLower and not IsKept(Fixed) and
-       IsSentenceStart(ALine, TokStart) then
-      Fixed[1] := Fixed[1].ToUpper;
-    if Fixed <> Core then
-    begin
-      ALearnWord := Core.ToLower;
-      Exit(Done(Length(Core) + Length(Trail), Fixed + Trail));
-    end;
-  end;
+  if Assigned(AKept) then
+    Kept :=
+      function(const AWord: string): Boolean
+      begin
+        Result := AKept(AWord);
+      end
+  else
+    Kept := nil;
+  Result := Ghbdtn.Typography.TryFixLineTail(ALine, ADelimiter, AFixes, Kept,
+    AOldLength, ANewText, ALearnWord);
 end;
 
 function ApplyCaseMode(const AText: string; AMode: TCaseMode): string;
-var
-  I: Integer;
-  C: Char;
-  SentenceStart: Boolean;
 begin
-  case AMode of
-    cmUpper:
-      Exit(AText.ToUpper);
-    cmLower:
-      Exit(AText.ToLower);
-    cmInvert:
-      Exit(InvertLetterCase(AText));
-  end;
-  Result := AText;
-  SentenceStart := True;
-  for I := 1 to Length(Result) do
-  begin
-    C := Result[I];
-    if C.IsLetter then
-    begin
-      if SentenceStart then
-        Result[I] := C.ToUpper
-      else
-        Result[I] := C.ToLower;
-      SentenceStart := False;
-    end
-    else if CharInSet(C, ['.', '!', '?', #10, #13]) then
-      SentenceStart := True;
-  end;
+  Result := Ghbdtn.Typography.ApplyCaseMode(AText, AMode);
 end;
 
 function InvertLetterCase(const AText: string): string;
-var
-  I: Integer;
-  C: Char;
 begin
-  Result := AText;
-  for I := 1 to Length(Result) do
-  begin
-    C := Result[I];
-    if not C.IsLetter then
-      Continue;
-    if C.IsUpper then
-      Result[I] := C.ToLower
-    else
-      Result[I] := C.ToUpper;
-  end;
+  Result := Ghbdtn.Typography.InvertLetterCase(AText);
 end;
 
 end.

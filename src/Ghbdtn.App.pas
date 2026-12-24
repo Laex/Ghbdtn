@@ -20,6 +20,7 @@ uses
   Ghbdtn.AutoStart,
   Ghbdtn.LayoutIndicator,
   Ghbdtn.CaretHint,
+  Ghbdtn.Fullscreen,
   Ghbdtn.Translit,
   Ghbdtn.SettingsForm,
   Ghbdtn.Hook{$IFDEF GHBDTN_UPDATE},
@@ -93,7 +94,7 @@ begin
 
   CreateComponents;
   AppSettings.LoadFromFile;
-  ConfigureDiagnostics(TPath.Combine(ExtractFilePath(ParamStr(0)),
+  ConfigureDiagnostics(TPath.Combine(ExtractFilePath(AppSettings.ConfigFilePath),
     'diagnostics.log'), AppSettings.DiagnosticsLevel);
   InitializeSound;
   ApplyAutoStart(AppSettings.AutoStart);
@@ -135,6 +136,7 @@ begin
 {$IFDEF GHBDTN_UPDATE}
   CancelUpdateCheck;
 {$ENDIF}
+  ShutdownCaretHint;
   if HookManager <> nil then
   begin
     HookManager.StopHook;
@@ -259,7 +261,13 @@ end;
 
 procedure TfrmApp.SaveSettings;
 begin
-  AppSettings.SaveToFile;
+  try
+    AppSettings.SaveToFile;
+  except
+    on E: Exception do
+      LogDiagnostic(dlError, deSettingsSaveFailed, ExceptionErrorCode(E),
+        E.Message);
+  end;
   UpdateMenuItems;
 end;
 
@@ -285,13 +293,15 @@ end;
 procedure TfrmApp.OnTimerTick(Sender: TObject);
 begin
   try
+    if AppSettings.PauseInFullscreen then
+      RefreshFullscreenCache;
     if HookManager <> nil then
       HookManager.CheckLangChange;
     CheckCapsLock;
     RefreshPauseIndicators;
   except
     on E: Exception do
-      LogDiagnostic(dlError, deTimerFailure, E.HelpContext);
+      LogDiagnostic(dlError, deTimerFailure, ExceptionErrorCode(E), E.Message);
   end;
 end;
 
@@ -351,7 +361,7 @@ begin
       FCaretHintArmed := True;
   except
     on E: Exception do
-      LogDiagnostic(dlError, deTrayUpdateFailed, E.HelpContext);
+      LogDiagnostic(dlError, deTrayUpdateFailed, ExceptionErrorCode(E), E.Message);
   end;
 end;
 

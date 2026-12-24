@@ -2,6 +2,9 @@ unit Ghbdtn.Diagnostics;
 
 interface
 
+uses
+  System.SysUtils;
+
 type
   TDiagnosticsLevel = (dlOff, dlError, dlInfo, dlVerbose);
   TDiagnosticEvent = (
@@ -23,7 +26,8 @@ type
     deStaleWorkDropped,
     deUpdateCheckFailed,
     deUpdateCurrent,
-    deLayoutSwitchFailed
+    deLayoutSwitchFailed,
+    deAutoStartFailed
   );
 
 procedure ConfigureDiagnostics(const AFilePath: string;
@@ -34,11 +38,12 @@ procedure LogDiagnostic(ALevel: TDiagnosticsLevel;
 procedure ResetDiagnostics;
 function EffectiveDiagnosticsLevel: TDiagnosticsLevel;
 function DiagnosticEventName(AEvent: TDiagnosticEvent): string;
+function ExceptionErrorCode(E: Exception): Integer;
 
 implementation
 
 uses
-  System.SysUtils,
+  Winapi.Windows,
   System.Classes,
   System.IOUtils,
   System.SyncObjs;
@@ -53,8 +58,18 @@ var
   DiagnosticsPath: string;
   RequestedLevel: TDiagnosticsLevel;
 
+function ExceptionErrorCode(E: Exception): Integer;
+begin
+  if E is EOSError then
+    Result := Integer(EOSError(E).ErrorCode)
+  else
+    Result := Integer(GetLastError);
+end;
+
 function EffectiveDiagnosticsLevel: TDiagnosticsLevel;
 begin
+  if DiagnosticsLock = nil then
+    Exit(dlOff);
   DiagnosticsLock.Acquire;
   try
 {$IFDEF RELEASE}
@@ -90,6 +105,7 @@ begin
     deUpdateCheckFailed: Result := 'update_check_failed';
     deUpdateCurrent: Result := 'update_current';
     deLayoutSwitchFailed: Result := 'layout_switch_failed';
+    deAutoStartFailed: Result := 'autostart_failed';
   else
     Result := 'unknown';
   end;
@@ -98,6 +114,8 @@ end;
 procedure ConfigureDiagnostics(const AFilePath: string;
   ALevel: TDiagnosticsLevel);
 begin
+  if DiagnosticsLock = nil then
+    Exit;
   DiagnosticsLock.Acquire;
   try
     DiagnosticsPath := AFilePath;
@@ -113,20 +131,24 @@ var
   SourcePath: string;
   DestinationPath: string;
 begin
-  if not FileExists(DiagnosticsPath) or
-     (TFile.GetSize(DiagnosticsPath) < MaxLogBytes) then
-    Exit;
-  for I := MaxRotatedFiles downto 1 do
-  begin
-    if I = 1 then
-      SourcePath := DiagnosticsPath
-    else
-      SourcePath := DiagnosticsPath + '.' + IntToStr(I - 1);
-    DestinationPath := DiagnosticsPath + '.' + IntToStr(I);
-    if FileExists(DestinationPath) then
-      TFile.Delete(DestinationPath);
-    if FileExists(SourcePath) then
-      TFile.Move(SourcePath, DestinationPath);
+  try
+    if not FileExists(DiagnosticsPath) or
+       (TFile.GetSize(DiagnosticsPath) < MaxLogBytes) then
+      Exit;
+    for I := MaxRotatedFiles downto 1 do
+    begin
+      if I = 1 then
+        SourcePath := DiagnosticsPath
+      else
+        SourcePath := DiagnosticsPath + '.' + IntToStr(I - 1);
+      DestinationPath := DiagnosticsPath + '.' + IntToStr(I);
+      if FileExists(DestinationPath) then
+        TFile.Delete(DestinationPath);
+      if FileExists(SourcePath) then
+        TFile.Move(SourcePath, DestinationPath);
+    end;
+  except
+    // A locked rotated file must not stop logging new entries.
   end;
 end;
 
@@ -135,6 +157,8 @@ procedure LogDiagnostic(ALevel: TDiagnosticsLevel;
 var
   Line: string;
 begin
+  if DiagnosticsLock = nil then
+    Exit;
   DiagnosticsLock.Acquire;
   try
     try
@@ -163,6 +187,8 @@ var
   I: Integer;
   Path: string;
 begin
+  if DiagnosticsLock = nil then
+    Exit;
   DiagnosticsLock.Acquire;
   try
     for I := MaxRotatedFiles downto 0 do
@@ -172,7 +198,11 @@ begin
       else
         Path := DiagnosticsPath + '.' + IntToStr(I);
       if (Path <> '') and FileExists(Path) then
+      try
         TFile.Delete(Path);
+      except
+        // A log open in a viewer must not crash the settings dialog.
+      end;
     end;
   finally
     DiagnosticsLock.Release;
@@ -184,6 +214,6 @@ initialization
   RequestedLevel := dlOff;
 
 finalization
-  DiagnosticsLock.Free;
+  FreeAndNil(DiagnosticsLock);
 
 end.

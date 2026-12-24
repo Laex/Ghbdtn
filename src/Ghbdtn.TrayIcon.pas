@@ -81,6 +81,36 @@ begin
   end;
 end;
 
+type
+  TGetSystemMetricsForDpiFunc = function(nIndex: Integer; dpi: UINT): Integer; stdcall;
+  TGetDpiForSystemFunc = function: UINT; stdcall;
+
+function SmallIconMetric(AIndex: Integer): Integer;
+var
+  User32: HMODULE;
+  GetMetricsForDpi: TGetSystemMetricsForDpiFunc;
+  GetDpiForSys: TGetDpiForSystemFunc;
+  Dpi: UINT;
+begin
+  User32 := GetModuleHandle('user32.dll');
+  if User32 <> 0 then
+  begin
+    @GetMetricsForDpi := GetProcAddress(User32, 'GetSystemMetricsForDpi');
+    @GetDpiForSys := GetProcAddress(User32, 'GetDpiForSystem');
+    if Assigned(GetMetricsForDpi) and Assigned(GetDpiForSys) then
+    begin
+      Dpi := GetDpiForSys();
+      if Dpi > 0 then
+      begin
+        Result := GetMetricsForDpi(AIndex, Dpi);
+        if Result > 0 then
+          Exit;
+      end;
+    end;
+  end;
+  Result := GetSystemMetrics(AIndex);
+end;
+
 procedure UpdateTrayIconLang(ATrayIcon: TTrayIcon; ALang: TLangKind;
   APaused: Boolean; ACaps: Boolean);
 var
@@ -98,9 +128,9 @@ begin
 
   TextStr := LangLabel(ALang, ACaps);
 
-  // System small icon size.
-  IconW := GetSystemMetrics(SM_CXSMICON);
-  IconH := GetSystemMetrics(SM_CYSMICON);
+  // System small icon size scaled for the system DPI.
+  IconW := SmallIconMetric(SM_CXSMICON);
+  IconH := SmallIconMetric(SM_CYSMICON);
   if IconW < 16 then IconW := 16;
   if IconH < 16 then IconH := 16;
 

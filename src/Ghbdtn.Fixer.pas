@@ -15,22 +15,21 @@ function IsTargetWindowValid(ATargetWindow: HWND): Boolean;
 { The control that has the keyboard focus in the foreground window, or 0. }
 function ForegroundFocusWindow: HWND;
 
-function ResolveInputTargetWindow(AForegroundWindow: HWND): HWND;
 function EnsureModifiersReleased: Boolean;
 function SendMarkedKey(AVirtualKey: Word; AKeyUp: Boolean = False;
   AScanCode: Word = 0; AFlags: DWORD = 0): Boolean;
 function SendMarkedKeyPress(AVirtualKey: Word): Boolean;
+{ Single non-blocking press without sleep retries, safe from a keyboard hook. }
+procedure SendMarkedKeyPressNoRetry(AVirtualKey: Word);
 { Presses an arrow key ACount times, with Shift held to extend a selection. }
 function SendMarkedArrow(AVirtualKey: Word; ACount: Integer;
   AWithShift: Boolean): Boolean;
 function SendMarkedShortcut(AModifier, AKey: Word): Boolean;
-function SendMarkedBackspaces(ACount: Integer): Boolean;
 function SendMarkedWordReplacement(ABackspaces: Integer; const AText: string;
-  ATrailingKey: Word): Boolean;
+  ATrailingKey: Word; ATargetWindow: HWND = 0): Boolean;
 function SendMarkedReplay(AVirtualKey, AScanCode: Word; AFlags: DWORD): Boolean;
 function TryCopySelection(ATargetWindow: HWND): Boolean;
 function TryPasteClipboard(ATargetWindow: HWND): Boolean;
-function TryReplaceSelection(ATargetWindow: HWND; const AText: string): Boolean;
 
 implementation
 
@@ -70,41 +69,42 @@ begin
     Result := Info.hwndFocus;
 end;
 
-function ResolveInputTargetWindow(AForegroundWindow: HWND): HWND;
+{ Advances past events already accepted by SendInput so a partial delivery
+  never replays earlier Backspace or shortcut events. }
+function SendInputSliceWithRetry(PFirst: PInput; ACount: Integer): Boolean;
 var
-  Info: TGUIThreadInfo;
-  ThreadId: DWORD;
+  Offset, Remaining, Attempt: Integer;
+  Sent: UINT;
 begin
-  Result := AForegroundWindow;
-  if AForegroundWindow = 0 then
-    Exit;
-  ThreadId := GetWindowThreadProcessId(AForegroundWindow, nil);
-  ZeroMemory(@Info, SizeOf(Info));
-  Info.cbSize := SizeOf(Info);
-  if GetGUIThreadInfo(ThreadId, Info) then
+  if (PFirst = nil) or (ACount <= 0) then
+    Exit(False);
+  Offset := 0;
+  Remaining := ACount;
+  Attempt := 0;
+  while Remaining > 0 do
   begin
-    if (Info.hwndFocus <> 0) and IsWindow(Info.hwndFocus) then
-      Exit(Info.hwndFocus);
-    if (Info.hwndCaret <> 0) and IsWindow(Info.hwndCaret) then
-      Exit(Info.hwndCaret);
+    Sent := SendInput(UINT(Remaining), PInput(PByte(PFirst) + Offset * SizeOf(TInput))^,
+      SizeOf(TInput));
+    if Sent > 0 then
+    begin
+      Inc(Offset, Integer(Sent));
+      Dec(Remaining, Integer(Sent));
+      Attempt := 0;
+      Continue;
+    end;
+    Inc(Attempt);
+    if Attempt >= SendRetryCount then
+      Exit(False);
+    Sleep(SendRetryDelayMs);
   end;
+  Result := True;
 end;
 
 function SendInputsWithRetry(var AInputs: array of TInput): Boolean;
-var
-  Attempt: Integer;
 begin
-  Result := False;
   if Length(AInputs) = 0 then
-    Exit;
-  for Attempt := 1 to SendRetryCount do
-  begin
-    if SendInput(Length(AInputs), AInputs[0], SizeOf(TInput)) =
-       UINT(Length(AInputs)) then
-      Exit(True);
-    if Attempt < SendRetryCount then
-      Sleep(SendRetryDelayMs);
-  end;
+    Exit(False);
+  Result := SendInputSliceWithRetry(@AInputs[0], Length(AInputs));
 end;
 
 function SendMarkedKey(AVirtualKey: Word; AKeyUp: Boolean;
@@ -123,26 +123,74 @@ begin
   Result := SendInputsWithRetry(Input);
 end;
 
+function KeyIsDown(AVirtualKey: Word): Boolean; inline;
+begin
+  Result := (GetAsyncKeyState(AVirtualKey) and $8000) <> 0;
+end;
+
+{ Releases only modifiers that are actually held down, preserving extended-key
+  flags for right-side modifiers and Win keys and avoiding spurious Alt key-ups
+  that would activate a window's menu bar. }
 function EnsureModifiersReleased: Boolean;
 var
   Attempt: Integer;
+  AnyHeld: Boolean;
 begin
-  Result := False;
   for Attempt := 1 to ModifierReleaseAttempts do
   begin
-    if ((GetAsyncKeyState(VK_SHIFT) and $8000) = 0) and
-       ((GetAsyncKeyState(VK_LSHIFT) and $8000) = 0) and
-       ((GetAsyncKeyState(VK_RSHIFT) and $8000) = 0) and
-       ((GetAsyncKeyState(VK_CONTROL) and $8000) = 0) and
-       ((GetAsyncKeyState(VK_MENU) and $8000) = 0) then
+    AnyHeld := False;
+    if KeyIsDown(VK_LSHIFT) then
+    begin
+      AnyHeld := True;
+      SendMarkedKey(VK_LSHIFT, True);
+    end;
+    if KeyIsDown(VK_RSHIFT) then
+    begin
+      AnyHeld := True;
+      SendMarkedKey(VK_RSHIFT, True);
+    end;
+    if KeyIsDown(VK_SHIFT) and not AnyHeld then
+    begin
+      AnyHeld := True;
+      SendMarkedKey(VK_SHIFT, True);
+    end;
+    if KeyIsDown(VK_LCONTROL) then
+    begin
+      AnyHeld := True;
+      SendMarkedKey(VK_LCONTROL, True);
+    end;
+    if KeyIsDown(VK_RCONTROL) then
+    begin
+      AnyHeld := True;
+      SendMarkedKey(VK_RCONTROL, True, 0, KEYEVENTF_EXTENDEDKEY);
+    end;
+    if KeyIsDown(VK_LMENU) then
+    begin
+      AnyHeld := True;
+      SendMarkedKey(VK_LMENU, True);
+    end;
+    if KeyIsDown(VK_RMENU) then
+    begin
+      AnyHeld := True;
+      SendMarkedKey(VK_RMENU, True, 0, KEYEVENTF_EXTENDEDKEY);
+    end;
+    if KeyIsDown(VK_LWIN) then
+    begin
+      AnyHeld := True;
+      SendMarkedKey(VK_LWIN, True, 0, KEYEVENTF_EXTENDEDKEY);
+    end;
+    if KeyIsDown(VK_RWIN) then
+    begin
+      AnyHeld := True;
+      SendMarkedKey(VK_RWIN, True, 0, KEYEVENTF_EXTENDEDKEY);
+    end;
+    if not AnyHeld then
       Exit(True);
-    SendMarkedKey(VK_LSHIFT, True);
-    SendMarkedKey(VK_RSHIFT, True);
-    SendMarkedKey(VK_SHIFT, True);
-    SendMarkedKey(VK_CONTROL, True);
-    SendMarkedKey(VK_MENU, True);
     Sleep(ModifierReleaseDelayMs);
   end;
+  Result := not (KeyIsDown(VK_SHIFT) or KeyIsDown(VK_LSHIFT) or
+    KeyIsDown(VK_RSHIFT) or KeyIsDown(VK_CONTROL) or KeyIsDown(VK_MENU) or
+    KeyIsDown(VK_LWIN) or KeyIsDown(VK_RWIN));
 end;
 
 function SendMarkedArrow(AVirtualKey: Word; ACount: Integer;
@@ -196,6 +244,19 @@ begin
   Result := SendInputsWithRetry(Inputs);
 end;
 
+procedure SendMarkedKeyPressNoRetry(AVirtualKey: Word);
+var
+  Inputs: array[0..1] of TInput;
+begin
+  ZeroMemory(@Inputs[0], SizeOf(Inputs));
+  Inputs[0].Itype := INPUT_KEYBOARD;
+  Inputs[0].ki.wVk := AVirtualKey;
+  Inputs[0].ki.dwExtraInfo := GHBDTN_INPUT_SIGNATURE;
+  Inputs[1] := Inputs[0];
+  Inputs[1].ki.dwFlags := KEYEVENTF_KEYUP;
+  SendInput(Length(Inputs), Inputs[0], SizeOf(TInput));
+end;
+
 function SendMarkedShortcut(AModifier, AKey: Word): Boolean;
 var
   Inputs: array[0..3] of TInput;
@@ -216,35 +277,11 @@ begin
   Result := SendInputsWithRetry(Inputs);
 end;
 
-function SendMarkedBackspaces(ACount: Integer): Boolean;
-var
-  Inputs: TArray<TInput>;
-  I, Index: Integer;
-begin
-  Result := True;
-  if ACount <= 0 then
-    Exit;
-  SetLength(Inputs, ACount * 2);
-  FillChar(Inputs[0], Length(Inputs) * SizeOf(TInput), 0);
-  Index := 0;
-  for I := 1 to ACount do
-  begin
-    Inputs[Index].Itype := INPUT_KEYBOARD;
-    Inputs[Index].ki.wVk := VK_BACK;
-    Inputs[Index].ki.dwExtraInfo := GHBDTN_INPUT_SIGNATURE;
-    Inputs[Index + 1] := Inputs[Index];
-    Inputs[Index + 1].ki.dwFlags := KEYEVENTF_KEYUP;
-    Inc(Index, 2);
-  end;
-  Result := SendInputsWithRetry(Inputs);
-end;
-
 function SendMarkedWordReplacement(ABackspaces: Integer; const AText: string;
-  ATrailingKey: Word): Boolean;
+  ATrailingKey: Word; ATargetWindow: HWND): Boolean;
 var
   Inputs: TArray<TInput>;
-  Count, Index, I, Attempt, Slice: Integer;
-  Sent: Boolean;
+  Count, Index, I, Slice: Integer;
 begin
   if ABackspaces < 0 then
     ABackspaces := 0;
@@ -291,24 +328,15 @@ begin
   Index := 0;
   while Result and (Index < Count) do
   begin
+    if (ATargetWindow <> 0) and not IsTargetWindowValid(ATargetWindow) then
+      Exit(False);
     if Index < ABackspaces * 2 then
       Slice := ABackspaces * 2
     else
       Slice := 2;
     if Index + Slice > Count then
       Slice := Count - Index;
-    Sent := False;
-    for Attempt := 1 to SendRetryCount do
-    begin
-      if SendInput(Slice, Inputs[Index], SizeOf(TInput)) = UINT(Slice) then
-      begin
-        Sent := True;
-        Break;
-      end;
-      if Attempt < SendRetryCount then
-        Sleep(SendRetryDelayMs);
-    end;
-    Result := Sent;
+    Result := SendInputSliceWithRetry(@Inputs[Index], Slice);
     Inc(Index, Slice);
     if Result and (Index < Count) then
       if Index <= ABackspaces * 2 then
@@ -329,7 +357,8 @@ begin
   Result := False;
   if not IsTargetWindowValid(ATargetWindow) then
     Exit;
-  EnsureModifiersReleased;
+  if not EnsureModifiersReleased then
+    Exit;
   Result := SendMarkedShortcut(VK_CONTROL, Ord('C'));
 end;
 
@@ -338,15 +367,9 @@ begin
   Result := False;
   if not IsTargetWindowValid(ATargetWindow) then
     Exit;
-  EnsureModifiersReleased;
+  if not EnsureModifiersReleased then
+    Exit;
   Result := SendMarkedShortcut(VK_CONTROL, Ord('V'));
-end;
-
-function TryReplaceSelection(ATargetWindow: HWND; const AText: string): Boolean;
-begin
-  // Caller puts AText on the clipboard. Paste replaces the still-active
-  // selection and does not inject Unicode through the keyboard hook.
-  Result := (AText <> '') and TryPasteClipboard(ATargetWindow);
 end;
 
 end.

@@ -44,9 +44,12 @@ end;
 
 function DarkerShade(AColor: TColor): TColor;
 var
-  Channels: Integer;
+  Channels: Cardinal;
 begin
-  Channels := Integer(AColor) and $FFFFFF;
+  if (Cardinal(AColor) and $80000000) <> 0 then
+    Channels := GetSysColor(Integer(Cardinal(AColor) and $FF))
+  else
+    Channels := Cardinal(AColor) and $FFFFFF;
   Result := TColor(RGB(
     Round(GetRValue(Channels) * BorderBrightness),
     Round(GetGValue(Channels) * BorderBrightness),

@@ -20,6 +20,7 @@ const
   LearningPromotionCount = 3;
   LearningScoreCap = 12;
   MaxLearningEntries = 256;
+  MinLearningStemLength = 4;
 
 function ApplyLearningAction(const AEntry: TLearningEntry;
   AAction: TLearningAction): TLearningEntry;
@@ -28,6 +29,13 @@ function LearningForcesSwitch(const AEntry: TLearningEntry): Boolean;
 function LearningEntryWeight(const AEntry: TLearningEntry): Integer;
 function BackspaceLearningAction(AErased, AConvertedLength: Integer;
   out AAction: TLearningAction): Boolean;
+{ Returns the morphological stem used to group inflected forms of a word.
+  Folds 'ё' to 'е' for Cyrillic and avoids stripping Russian QWERTY endings
+  from genuine English dictionary words. }
+function LearningWordStem(const ALower: string): string;
+{ Returns a positive group id for irregular Russian word families (e.g.
+  "идти"/"шёл", "человек"/"люди"), or 0 when the word is not in a family. }
+function LearningFamilyId(const ALower: string): Integer;
 function LearnedFormsMatch(const ALeft, ARight: string): Boolean;
 
 implementation
@@ -35,7 +43,8 @@ implementation
 uses
   System.SysUtils,
   System.Generics.Collections,
-  Ghbdtn.Layout;
+  Ghbdtn.Layout,
+  Ghbdtn.WordFreq;
 
 function ClampLearningScore(AValue: Integer): Integer;
 begin
@@ -119,7 +128,6 @@ begin
 end;
 
 const
-  MinStemLength = 4;
   RuSuffixSource: array of string = [
     'ами', 'ями', 'ого', 'ему', 'ому', 'ыми', 'ими',
     'ах', 'ях', 'ов', 'ев', 'ий', 'ый', 'ой', 'ая', 'яя', 'ое', 'ее',
@@ -133,12 +141,40 @@ var
   GFamily: TDictionary<string, Integer>;
   GFamilySeq: Integer;
 
-function SameFamily(const ALeft, ARight: string): Boolean; forward;
-
 function EndsWithWord(const AWord, ASuffix: string): Boolean;
+var
+  WordLen, SufLen, I, Offset: Integer;
 begin
-  Result := (ASuffix <> '') and (Length(ASuffix) < Length(AWord)) and
-    (Copy(AWord, Length(AWord) - Length(ASuffix) + 1, Length(ASuffix)) = ASuffix);
+  SufLen := Length(ASuffix);
+  WordLen := Length(AWord);
+  if (SufLen = 0) or (SufLen >= WordLen) then
+    Exit(False);
+  Offset := WordLen - SufLen;
+  for I := 1 to SufLen do
+    if AWord[Offset + I] <> ASuffix[I] then
+      Exit(False);
+  Result := True;
+end;
+
+function FoldCyrillicYo(const ALower: string): string;
+var
+  I: Integer;
+  HasYo: Boolean;
+begin
+  HasYo := False;
+  for I := 1 to Length(ALower) do
+    if ALower[I] = 'ё' then
+    begin
+      HasYo := True;
+      Break;
+    end;
+  if not HasYo then
+    Exit(ALower);
+  Result := ALower;
+  UniqueString(Result);
+  for I := 1 to Length(Result) do
+    if Result[I] = 'ё' then
+      Result[I] := 'е';
 end;
 
 function IsCyrillicLearningWord(const AWord: string): Boolean;
@@ -173,48 +209,64 @@ begin
   end;
 end;
 
-function WordStem(const ALower: string): string;
+function LearningWordStem(const ALower: string): string;
 var
-  Suffixes: TArray<string>;
-  Suffix: string;
+  Folded, Suffix: string;
+  I: Integer;
 begin
-  Result := ALower;
   if IsCyrillicLearningWord(ALower) then
-    Suffixes := GRuSuffixes
-  else if IsLatinLearningWord(ALower) then
-    Suffixes := GEnSuffixes
-  else
-    Exit;
-  for Suffix in Suffixes do
-    if EndsWithWord(ALower, Suffix) and
-       (Length(ALower) - Length(Suffix) >= MinStemLength) then
-      Exit(Copy(ALower, 1, Length(ALower) - Length(Suffix)));
+  begin
+    Folded := FoldCyrillicYo(ALower);
+    for I := 0 to High(GRuSuffixes) do
+    begin
+      Suffix := GRuSuffixes[I];
+      if (Length(Folded) - Length(Suffix) >= MinLearningStemLength) and
+         EndsWithWord(Folded, Suffix) then
+        Exit(Copy(Folded, 1, Length(Folded) - Length(Suffix)));
+    end;
+    Exit(Folded);
+  end;
+  if IsLatinLearningWord(ALower) then
+  begin
+    // Russian QWERTY endings only apply to Russian words typed on the English
+    // layout, never to common English words like "state"/"stats" or "form"/"forms".
+    if WordCost(ALower, lkEN) >= 0 then
+      Exit(ALower);
+    for I := 0 to High(GEnSuffixes) do
+    begin
+      Suffix := GEnSuffixes[I];
+      if (Length(ALower) - Length(Suffix) >= MinLearningStemLength) and
+         EndsWithWord(ALower, Suffix) then
+        Exit(Copy(ALower, 1, Length(ALower) - Length(Suffix)));
+    end;
+  end;
+  Result := ALower;
+end;
+
+function LearningFamilyId(const ALower: string): Integer;
+begin
+  if (GFamily = nil) or not GFamily.TryGetValue(ALower, Result) then
+    Result := 0;
 end;
 
 function LearnedFormsMatch(const ALeft, ARight: string): Boolean;
 var
   Left, Right, LeftStem, RightStem: string;
+  LeftFam, RightFam: Integer;
 begin
   Left := ALeft.ToLower;
   Right := ARight.ToLower;
   if Left = Right then
     Exit(True);
-  LeftStem := WordStem(Left);
-  RightStem := WordStem(Right);
-  Result := (Length(LeftStem) >= MinStemLength) and (LeftStem = RightStem) and
-    ((LeftStem <> Left) or (RightStem <> Right));
+  LeftStem := LearningWordStem(Left);
+  RightStem := LearningWordStem(Right);
+  Result := (Length(LeftStem) >= MinLearningStemLength) and (LeftStem = RightStem);
   if not Result then
-    Result := SameFamily(Left, Right);
-end;
-
-function SameFamily(const ALeft, ARight: string): Boolean;
-var
-  LeftId, RightId: Integer;
-begin
-  Result := (GFamily <> nil) and
-    GFamily.TryGetValue(ALeft, LeftId) and
-    GFamily.TryGetValue(ARight, RightId) and
-    (LeftId = RightId);
+  begin
+    LeftFam := LearningFamilyId(Left);
+    RightFam := LearningFamilyId(Right);
+    Result := (LeftFam > 0) and (LeftFam = RightFam);
+  end;
 end;
 
 procedure PrepareSuffixes;

@@ -13,23 +13,11 @@ function IsFocusedPasswordField: Boolean;
 implementation
 
 uses
-  Winapi.Messages,
-  Winapi.ActiveX,
   System.SysUtils,
-  Winapi.UIAutomation;
+  Ghbdtn.FieldWatch;
 
 const
-  PasswordCacheMs = 250;
-  PasswordQueryTimeoutMs = 25;
   PasswordParentDepth = 3;
-
-var
-  CachedFocus: HWND;
-  CachedIsPassword: Boolean;
-  CachedTick: UInt64;
-  UiaCachedFocus: HWND;
-  UiaCachedPassword: Boolean;
-  UiaCachedValid: Boolean;
 
 function LooksLikePasswordControl(AStyle: NativeInt; APasswordChar: Integer): Boolean;
 begin
@@ -46,127 +34,55 @@ end;
 
 function AutomationPasswordProbeApplies(const AClassName: string): Boolean;
 begin
-  // Classic edit controls already answer EM_GETPASSWORDCHAR.
+  // Classic edit controls expose ES_PASSWORD directly.
   Result := not IsClassicEditClass(AClassName);
 end;
 
-function AutomationClient: IUIAutomation;
-begin
-  Result := nil;
-  if Failed(CoCreateInstance(CLSID_CUIAutomation, nil, CLSCTX_INPROC_SERVER,
-    IUIAutomation, Result)) then
-    Result := nil;
-end;
-
-function FocusedElementIsPassword: Boolean;
+function FocusWindow(out AForeground: HWND): HWND;
 var
-  Client: IUIAutomation;
-  Element: IUIAutomationElement;
-  Flag: BOOL;
-  Init: HRESULT;
-begin
-  Result := False;
-  Init := CoInitializeEx(nil, COINIT_APARTMENTTHREADED);
-  if (Init <> S_OK) and (Init <> S_FALSE) then
-    Exit;
-  try
-    try
-      Client := AutomationClient;
-      if Client = nil then
-        Exit;
-      Element := nil;
-      if Failed(Client.GetFocusedElement(Element)) or (Element = nil) then
-        Exit;
-      Flag := False;
-      if Failed(Element.get_CurrentIsPassword(Flag)) then
-        Exit;
-      Result := Flag;
-    except
-      Result := False;
-    end;
-  finally
-    if Init = S_OK then
-      CoUninitialize;
-  end;
-end;
-
-function FocusWindow: HWND;
-var
-  Foreground: HWND;
   Info: TGUIThreadInfo;
   ThreadId: DWORD;
 begin
   Result := 0;
-  Foreground := GetForegroundWindow;
-  if Foreground = 0 then
+  AForeground := GetForegroundWindow;
+  if AForeground = 0 then
     Exit;
-  ThreadId := GetWindowThreadProcessId(Foreground, nil);
+  ThreadId := GetWindowThreadProcessId(AForeground, nil);
   ZeroMemory(@Info, SizeOf(Info));
   Info.cbSize := SizeOf(Info);
   if GetGUIThreadInfo(ThreadId, Info) and (Info.hwndFocus <> 0) then
     Result := Info.hwndFocus
   else
-    Result := Foreground;
+    Result := AForeground;
 end;
 
-function WindowIsPassword(AWindow: HWND): Boolean;
-var
-  Style: NativeInt;
-  PasswordChar: DWORD_PTR;
+function WindowStyleIsPassword(AWindow: HWND): Boolean;
 begin
-  Result := False;
-  if (AWindow = 0) or not IsWindow(AWindow) then
-    Exit;
-  Style := GetWindowLong(AWindow, GWL_STYLE);
-  PasswordChar := 0;
-  SendMessageTimeout(AWindow, EM_GETPASSWORDCHAR, 0, 0,
-    SMTO_ABORTIFHUNG or SMTO_NORMAL, PasswordQueryTimeoutMs, @PasswordChar);
-  Result := LooksLikePasswordControl(Style, Integer(PasswordChar));
+  Result := (AWindow <> 0) and IsWindow(AWindow) and
+    LooksLikePasswordControl(GetWindowLong(AWindow, GWL_STYLE), 0);
 end;
 
+{ Called from the low-level keyboard hook: never performs cross-process
+  SendMessageTimeout or COM/UIA calls on the hook stack. Modern controls
+  (browsers, Electron, WPF, Qt) are tracked asynchronously by TFieldWatcher,
+  which updates per-element even when multiple fields share one HWND. }
 function IsFocusedPasswordField: Boolean;
 var
-  Current: HWND;
+  Foreground, Current: HWND;
   Steps: Integer;
-  ClassName: array[0..127] of Char;
 begin
-  Current := FocusWindow;
-  if (Current = CachedFocus) and
-     (GetTickCount64 - CachedTick <= PasswordCacheMs) then
-    Exit(CachedIsPassword);
-
-  CachedFocus := Current;
-  CachedTick := GetTickCount64;
-  CachedIsPassword := False;
+  Current := FocusWindow(Foreground);
+  if IsTrackedPasswordField(Foreground) then
+    Exit(True);
   Steps := 0;
   while (Current <> 0) and (Steps < PasswordParentDepth) do
   begin
-    if WindowIsPassword(Current) then
-    begin
-      CachedIsPassword := True;
-      Break;
-    end;
+    if WindowStyleIsPassword(Current) then
+      Exit(True);
     Current := GetParent(Current);
     Inc(Steps);
   end;
-
-  Current := CachedFocus;
-  if not CachedIsPassword and (Current <> 0) and
-     (GetClassName(Current, ClassName, Length(ClassName)) > 0) and
-     AutomationPasswordProbeApplies(ClassName) then
-  begin
-    // One UI Automation query per focus. Repeating it on every key would
-    // stall the low-level hook if the target is slow.
-    if (not UiaCachedValid) or (UiaCachedFocus <> Current) then
-    begin
-      UiaCachedFocus := Current;
-      UiaCachedValid := True;
-      UiaCachedPassword := FocusedElementIsPassword;
-    end;
-    if UiaCachedPassword then
-      CachedIsPassword := True;
-  end;
-  Result := CachedIsPassword;
+  Result := False;
 end;
 
 end.

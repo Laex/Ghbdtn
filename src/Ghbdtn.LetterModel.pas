@@ -575,6 +575,11 @@ begin
     Result := RussianLetters;
 end;
 
+const
+  // Non-alphabet characters (other scripts, symbols) are penalized so foreign
+  // strings do not look cheap under a language model; hyphens stay neutral.
+  OtherCharCost = 52;
+
 function ModelCost(const AWord, ACosts: string; ALetters: Integer;
   ARussian: Boolean; AWithEnd: Boolean): Integer;
 var
@@ -594,9 +599,13 @@ begin
     else
       Next := EnglishIndex(AWord[I]);
     Cell := Ord(ACosts[(Prev2 * Rows + Prev) * Width + Next + 1]) - CostBase;
-    if (not ARussian) and (I <= Length(AWord)) and (Next = ALetters) and
-       IsRussianLetterKey(AWord[I]) then
-      Cell := InnerKeyCost;
+    if (I <= Length(AWord)) and (Next = ALetters) then
+    begin
+      if (not ARussian) and IsRussianLetterKey(AWord[I]) then
+        Cell := InnerKeyCost
+      else if AWord[I] <> '-' then
+        Cell := OtherCharCost;
+    end;
     Inc(Result, Cell);
     Prev2 := Prev;
     Prev := Next + 1;
@@ -606,10 +615,12 @@ end;
 function WordModelCost(const ALower: string; ALang: TLangKind;
   AWithEnd: Boolean): Integer;
 begin
-  if ALang = lkEN then
-    Result := ModelCost(ALower, EnglishCosts, EnglishLetters, False, AWithEnd)
+  case ALang of
+    lkEN: Result := ModelCost(ALower, EnglishCosts, EnglishLetters, False, AWithEnd);
+    lkRU: Result := ModelCost(ALower, RussianCosts, RussianLetters, True, AWithEnd);
   else
-    Result := ModelCost(ALower, RussianCosts, RussianLetters, True, AWithEnd);
+    Result := 0;
+  end;
 end;
 
 function LetterModelCost(const ALower: string; ALang: TLangKind): Integer;

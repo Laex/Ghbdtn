@@ -15,12 +15,14 @@ uses
   Ghbdtn.MarkerAnimation in 'src\Ghbdtn.MarkerAnimation.pas',
   Ghbdtn.Buffer in 'src\Ghbdtn.Buffer.pas',
   Ghbdtn.KeyState in 'src\Ghbdtn.KeyState.pas',
+  Ghbdtn.Gestures in 'src\Ghbdtn.Gestures.pas',
   Ghbdtn.Learning in 'src\Ghbdtn.Learning.pas',
   Ghbdtn.Phrase in 'src\Ghbdtn.Phrase.pas',
   Ghbdtn.LetterModel in 'src\Ghbdtn.LetterModel.pas',
   Ghbdtn.WordFreq in 'src\Ghbdtn.WordFreq.pas',
   Ghbdtn.Reading in 'src\Ghbdtn.Reading.pas',
   Ghbdtn.Heuristics in 'src\Ghbdtn.Heuristics.pas',
+  Ghbdtn.Typography in 'src\Ghbdtn.Typography.pas',
   Ghbdtn.Analyzer in 'src\Ghbdtn.Analyzer.pas',
   Ghbdtn.Fixer in 'src\Ghbdtn.Fixer.pas',
   Ghbdtn.Diagnostics in 'src\Ghbdtn.Diagnostics.pas',
@@ -33,7 +35,10 @@ uses
   Ghbdtn.InputQueue in 'src\Ghbdtn.InputQueue.pas',
   Ghbdtn.InputWorker in 'src\Ghbdtn.InputWorker.pas',
   Ghbdtn.Password in 'src\Ghbdtn.Password.pas',
+  Ghbdtn.CaretLocator in 'src\Ghbdtn.CaretLocator.pas',
   Ghbdtn.CaretHint in 'src\Ghbdtn.CaretHint.pas',
+  Ghbdtn.SettingsControls in 'src\Ghbdtn.SettingsControls.pas',
+  Ghbdtn.SettingsDialogs in 'src\Ghbdtn.SettingsDialogs.pas',
   Ghbdtn.SettingsForm in 'src\Ghbdtn.SettingsForm.pas',
   Ghbdtn.Hook in 'src\Ghbdtn.Hook.pas',
   Ghbdtn.Update in 'src\Ghbdtn.Update.pas';
@@ -58,7 +63,6 @@ begin
   end;
   try
     Application.Initialize;
-    InitializeSound;
     Application.MainFormOnTaskbar := False;
     Application.ShowMainForm := False;
     Application.Title := 'Ghbdtn';

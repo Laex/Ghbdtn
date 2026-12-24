@@ -81,6 +81,7 @@
         <DCC_Namespace>Winapi;System.Win;Data.Win;Datasnap.Win;Web.Win;Soap.Win;Xml.Win;$(DCC_Namespace)</DCC_Namespace>
         <DCC_Platform>x64</DCC_Platform>
         <Manifest_File>$(BDS)\bin\default_app.manifest</Manifest_File>
+        <AppDPIAwarenessMode>PerMonitorV2</AppDPIAwarenessMode>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Cfg_1)'!=''">
         <DCC_Define>RELEASE;$(DCC_Define)</DCC_Define>
@@ -120,12 +121,14 @@
         <DCCReference Include="src\Ghbdtn.MarkerAnimation.pas"/>
         <DCCReference Include="src\Ghbdtn.Buffer.pas"/>
         <DCCReference Include="src\Ghbdtn.KeyState.pas"/>
+        <DCCReference Include="src\Ghbdtn.Gestures.pas"/>
         <DCCReference Include="src\Ghbdtn.Learning.pas"/>
         <DCCReference Include="src\Ghbdtn.Phrase.pas"/>
         <DCCReference Include="src\Ghbdtn.LetterModel.pas"/>
         <DCCReference Include="src\Ghbdtn.WordFreq.pas"/>
         <DCCReference Include="src\Ghbdtn.Reading.pas"/>
         <DCCReference Include="src\Ghbdtn.Heuristics.pas"/>
+        <DCCReference Include="src\Ghbdtn.Typography.pas"/>
         <DCCReference Include="src\Ghbdtn.Analyzer.pas"/>
         <DCCReference Include="src\Ghbdtn.Fixer.pas"/>
         <DCCReference Include="src\Ghbdtn.Diagnostics.pas"/>
@@ -138,7 +141,10 @@
         <DCCReference Include="src\Ghbdtn.InputQueue.pas"/>
         <DCCReference Include="src\Ghbdtn.InputWorker.pas"/>
         <DCCReference Include="src\Ghbdtn.Password.pas"/>
+        <DCCReference Include="src\Ghbdtn.CaretLocator.pas"/>
         <DCCReference Include="src\Ghbdtn.CaretHint.pas"/>
+        <DCCReference Include="src\Ghbdtn.SettingsControls.pas"/>
+        <DCCReference Include="src\Ghbdtn.SettingsDialogs.pas"/>
         <DCCReference Include="src\Ghbdtn.SettingsForm.pas"/>
         <DCCReference Include="src\Ghbdtn.Hook.pas"/>
         <DCCReference Include="src\Ghbdtn.Update.pas"/>

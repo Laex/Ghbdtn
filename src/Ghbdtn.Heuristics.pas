@@ -18,8 +18,8 @@ function IsFileExtension(const ALower: string): Boolean;
 function IsTechnicalTerm(const ALower: string): Boolean;
 function HasTechnicalTermWithPrefix(const ALower: string): Boolean;
 
-{ Whether a lowercase word has a vowel of the language; a word without one
-  is an abbreviation or noise, not a word of that language. }
+{ Whether a word has a vowel of the language (case-insensitive); a word without
+  one is an abbreviation or noise, not a word of that language. }
 function HasVowel(const ALower: string; ALang: TLangKind): Boolean;
 
 implementation
@@ -136,12 +136,22 @@ end;
 
 function HasTechnicalTermWithPrefix(const ALower: string): Boolean;
 var
-  Term: string;
+  LowIdx, HighIdx, Mid: Integer;
 begin
-  for Term in GTechnicalTerms do
-    if Term.StartsWith(ALower) then
-      Exit(True);
-  Result := False;
+  if ALower = '' then
+    Exit(False);
+  LowIdx := 0;
+  HighIdx := Length(GTechnicalTerms);
+  while LowIdx < HighIdx do
+  begin
+    Mid := (LowIdx + HighIdx) div 2;
+    if CompareStr(GTechnicalTerms[Mid], ALower) < 0 then
+      LowIdx := Mid + 1
+    else
+      HighIdx := Mid;
+  end;
+  Result := (LowIdx < Length(GTechnicalTerms)) and
+    GTechnicalTerms[LowIdx].StartsWith(ALower);
 end;
 
 function IsRussianFunctionWord(const S: string): Boolean;
@@ -162,7 +172,7 @@ var
   I: Integer;
 begin
   for I := 1 to Length(S) do
-    if CharInSet(S[I], ['a', 'e', 'i', 'o', 'u', 'y']) then
+    if CharInSet(S[I], ['a', 'e', 'i', 'o', 'u', 'y', 'A', 'E', 'I', 'O', 'U', 'Y']) then
       Exit(True);
   Result := False;
 end;
@@ -179,10 +189,12 @@ end;
 
 function HasVowel(const ALower: string; ALang: TLangKind): Boolean;
 begin
-  if ALang = lkEN then
-    Result := HasEnglishVowel(ALower)
+  case ALang of
+    lkEN: Result := HasEnglishVowel(ALower);
+    lkRU: Result := HasRussianVowel(ALower);
   else
-    Result := HasRussianVowel(ALower);
+    Result := False;
+  end;
 end;
 
 initialization

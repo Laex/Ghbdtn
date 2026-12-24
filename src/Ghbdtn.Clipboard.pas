@@ -39,16 +39,22 @@ function ClipboardSequence: DWORD;
 function ClipboardHoldsText(const AText: string): Boolean;
 
 { Copies every format on the clipboard. The capture is refused (and nothing is
-  changed) when some format cannot be copied as plain bytes, such as a GDI
-  handle without a DIB, or when the content is larger than the size cap, so
+  changed) when some format cannot be copied as plain bytes (GDI handles
+  without a DIB, OLE objects) or when the content exceeds the size cap, so
   the caller never clears a clipboard it cannot put back. }
 function TryCaptureClipboard(out ASnapshot: TClipboardSnapshot;
   out AResult: TClipboardCaptureResult): Boolean;
 function TryRestoreClipboard(const ASnapshot: TClipboardSnapshot): Boolean;
+{ Restores ASnapshot atomically inside a single OpenClipboard session only if
+  the clipboard still belongs to this conversion (matching sequence number or
+  matching text), avoiding a TOCTOU race against another app writing in between. }
+function TryRestoreClipboardIfOwned(const ASnapshot: TClipboardSnapshot;
+  AOwnedSequence: DWORD; const ASelectedText, AConvertedText: string): Boolean;
 
 implementation
 
 uses
+  System.SyncObjs,
   Ghbdtn.Diagnostics;
 
 const
@@ -58,14 +64,46 @@ const
   MaxSnapshotFormats = 64;
   CF_DSPFIRST = $0080;
   CF_DSPLAST = $008E;
+  // OLE formats whose raw bytes break or trigger heavy delayed rendering when
+  // copied across processes.
+  UnsupportedOleFormats: array[0..7] of string = (
+    'Ole Private Data',
+    'Object Descriptor',
+    'Link Source Descriptor',
+    'Native',
+    'OwnerLink',
+    'ObjectLink',
+    'Embed Source',
+    'Embedded Object');
+
+var
+  ClipboardOwnerLock: TCriticalSection;
+  ClipboardOwnerWnd: HWND;
+
+function ClipboardOwnerWindow: HWND;
+begin
+  if ClipboardOwnerLock = nil then
+    Exit(0);
+  ClipboardOwnerLock.Acquire;
+  try
+    if (ClipboardOwnerWnd = 0) or not IsWindow(ClipboardOwnerWnd) then
+      ClipboardOwnerWnd := CreateWindowEx(0, 'STATIC', nil, 0, 0, 0, 0, 0,
+        HWND_MESSAGE, 0, HInstance, nil);
+    Result := ClipboardOwnerWnd;
+  finally
+    ClipboardOwnerLock.Release;
+  end;
+end;
 
 function OpenClipboardWithRetry: Boolean;
 var
   Attempt: Integer;
+  Owner: HWND;
 begin
+  Owner := ClipboardOwnerWindow;
   for Attempt := 1 to ClipboardRetryCount do
   begin
-    if OpenClipboard(0) then
+    if OpenClipboard(Owner) then
       Exit(True);
     Sleep(ClipboardRetryDelayMs);
   end;
@@ -109,19 +147,27 @@ begin
   end;
 end;
 
-function ClipboardHoldsText(const AText: string): Boolean;
+function OpenClipboardHoldsText(const AText: string): Boolean;
 var
   Data: THandle;
   Truncated: Boolean;
 begin
   Result := False;
+  if AText = '' then
+    Exit;
+  Data := GetClipboardData(CF_UNICODETEXT);
+  if Data <> 0 then
+    Result := ClipboardHandleToString(Data, Length(AText) + 1,
+      Truncated) = AText;
+end;
+
+function ClipboardHoldsText(const AText: string): Boolean;
+begin
+  Result := False;
   if not OpenClipboardWithRetry then
     Exit;
   try
-    Data := GetClipboardData(CF_UNICODETEXT);
-    if Data <> 0 then
-      Result := ClipboardHandleToString(Data, Length(AText) + 1,
-        Truncated) = AText;
+    Result := OpenClipboardHoldsText(AText);
   finally
     CloseClipboard;
   end;
@@ -139,7 +185,7 @@ begin
   AText := '';
   ATruncated := False;
   Result := False;
-  if not OpenClipboard(0) then
+  if not OpenClipboard(ClipboardOwnerWindow) then
     Exit;
   try
     Data := GetClipboardData(CF_UNICODETEXT);
@@ -191,47 +237,43 @@ var
   Ptr: Pointer;
   ByteCount: NativeUInt;
   Text: string;
+  Owner: HWND;
 begin
   Text := AText;
+  Owner := ClipboardOwnerWindow;
   for Attempt := 1 to ClipboardRetryCount do
   begin
-    ByteCount := (Length(Text) + 1) * SizeOf(WideChar);
-    Data := GlobalAlloc(GMEM_MOVEABLE, ByteCount);
-    if Data = 0 then
-      Continue;
-    Ptr := GlobalLock(Data);
-    if Ptr = nil then
-    begin
-      GlobalFree(Data);
-      Continue;
-    end;
+    if OpenClipboard(Owner) then
     try
-      if Text <> '' then
-        Move(PWideChar(Text)^, Ptr^, ByteCount)
-      else
-        PWideChar(Ptr)^ := #0;
-    finally
-      GlobalUnlock(Data);
-    end;
-
-    if OpenClipboardWithRetry then
-    try
-      EmptyClipboard;
-      if SetClipboardData(CF_UNICODETEXT, Data) <> 0 then
+      ByteCount := (Length(Text) + 1) * SizeOf(WideChar);
+      Data := GlobalAlloc(GMEM_MOVEABLE, ByteCount);
+      if Data <> 0 then
       begin
-        Data := 0;
-        HideOpenClipboardFromHistory;
-        Exit(True);
+        Ptr := GlobalLock(Data);
+        if Ptr <> nil then
+        begin
+          try
+            if Text <> '' then
+              Move(PWideChar(Text)^, Ptr^, ByteCount)
+            else
+              PWideChar(Ptr)^ := #0;
+          finally
+            GlobalUnlock(Data);
+          end;
+          EmptyClipboard;
+          if SetClipboardData(CF_UNICODETEXT, Data) <> 0 then
+          begin
+            HideOpenClipboardFromHistory;
+            Exit(True);
+          end;
+        end;
+        GlobalFree(Data);
       end;
     finally
       CloseClipboard;
-      if Data <> 0 then
-        GlobalFree(Data);
-    end
-    else
-      GlobalFree(Data);
-
-    Sleep(ClipboardRetryDelayMs);
+    end;
+    if Attempt < ClipboardRetryCount then
+      Sleep(ClipboardRetryDelayMs);
   end;
   LogDiagnostic(dlError, deClipboardWriteFailed);
   Result := False;
@@ -259,6 +301,24 @@ begin
     ((AFormat >= CF_PRIVATEFIRST) and (AFormat <= CF_PRIVATELAST));
 end;
 
+function IsUnsupportedOleFormat(AFormat: UINT): Boolean;
+var
+  Buf: array[0..127] of Char;
+  Len: Integer;
+  Name, Item: string;
+begin
+  if AFormat < $C000 then
+    Exit(False);
+  Len := GetClipboardFormatName(AFormat, Buf, Length(Buf));
+  if Len <= 0 then
+    Exit(False);
+  SetString(Name, Buf, Len);
+  for Item in UnsupportedOleFormats do
+    if SameText(Name, Item) then
+      Exit(True);
+  Result := False;
+end;
+
 function TryCaptureClipboardOpen(out ASnapshot: TClipboardSnapshot;
   out AResult: TClipboardCaptureResult): Boolean;
 var
@@ -279,6 +339,12 @@ begin
   while Format <> 0 do
   begin
     if Length(Formats) >= MaxSnapshotFormats then
+    begin
+      AResult := ccUnsupported;
+      Exit;
+    end;
+    // Refuse OLE payloads before GetClipboardData triggers delayed rendering.
+    if IsUnsupportedOleFormat(Format) then
     begin
       AResult := ccUnsupported;
       Exit;
@@ -368,11 +434,46 @@ begin
   end;
 end;
 
-function TryRestoreClipboard(const ASnapshot: TClipboardSnapshot): Boolean;
+function RestoreClipboardOpen(const ASnapshot: TClipboardSnapshot): Boolean;
 var
   Item: TClipboardFormatData;
   Data: THandle;
   Ptr: Pointer;
+begin
+  EmptyClipboard;
+  Result := True;
+  for Item in ASnapshot.Items do
+  begin
+    Data := GlobalAlloc(GMEM_MOVEABLE, Length(Item.Bytes));
+    if Data = 0 then
+    begin
+      Result := False;
+      Continue;
+    end;
+    Ptr := GlobalLock(Data);
+    if Ptr = nil then
+    begin
+      GlobalFree(Data);
+      Result := False;
+      Continue;
+    end;
+    try
+      Move(Item.Bytes[0], Ptr^, Length(Item.Bytes));
+    finally
+      GlobalUnlock(Data);
+    end;
+    if SetClipboardData(Item.Format, Data) = 0 then
+    begin
+      GlobalFree(Data);
+      Result := False;
+    end;
+  end;
+  // An empty snapshot stays an empty clipboard.
+  if Length(ASnapshot.Items) > 0 then
+    HideOpenClipboardFromHistory;
+end;
+
+function TryRestoreClipboard(const ASnapshot: TClipboardSnapshot): Boolean;
 begin
   Result := False;
   if not OpenClipboardWithRetry then
@@ -381,42 +482,45 @@ begin
     Exit;
   end;
   try
-    EmptyClipboard;
-    Result := True;
-    for Item in ASnapshot.Items do
-    begin
-      Data := GlobalAlloc(GMEM_MOVEABLE, Length(Item.Bytes));
-      if Data = 0 then
-      begin
-        Result := False;
-        Continue;
-      end;
-      Ptr := GlobalLock(Data);
-      if Ptr = nil then
-      begin
-        GlobalFree(Data);
-        Result := False;
-        Continue;
-      end;
-      try
-        Move(Item.Bytes[0], Ptr^, Length(Item.Bytes));
-      finally
-        GlobalUnlock(Data);
-      end;
-      if SetClipboardData(Item.Format, Data) = 0 then
-      begin
-        GlobalFree(Data);
-        Result := False;
-      end;
-    end;
-    // An empty snapshot stays an empty clipboard.
-    if Length(ASnapshot.Items) > 0 then
-      HideOpenClipboardFromHistory;
+    Result := RestoreClipboardOpen(ASnapshot);
   finally
     CloseClipboard;
   end;
   if not Result then
     LogDiagnostic(dlError, deClipboardRestoreFailed);
 end;
+
+function TryRestoreClipboardIfOwned(const ASnapshot: TClipboardSnapshot;
+  AOwnedSequence: DWORD; const ASelectedText, AConvertedText: string): Boolean;
+begin
+  Result := False;
+  if not OpenClipboardWithRetry then
+  begin
+    LogDiagnostic(dlError, deClipboardRestoreFailed);
+    Exit;
+  end;
+  try
+    if (GetClipboardSequenceNumber = AOwnedSequence) or
+       OpenClipboardHoldsText(ASelectedText) or
+       OpenClipboardHoldsText(AConvertedText) then
+      Result := RestoreClipboardOpen(ASnapshot)
+    else
+      Exit(True);
+  finally
+    CloseClipboard;
+  end;
+  if not Result then
+    LogDiagnostic(dlError, deClipboardRestoreFailed);
+end;
+
+initialization
+  ClipboardOwnerLock := TCriticalSection.Create;
+  ClipboardOwnerWnd := 0;
+
+finalization
+  if (ClipboardOwnerWnd <> 0) and IsWindow(ClipboardOwnerWnd) then
+    DestroyWindow(ClipboardOwnerWnd);
+  ClipboardOwnerWnd := 0;
+  FreeAndNil(ClipboardOwnerLock);
 
 end.

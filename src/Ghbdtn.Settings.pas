@@ -75,6 +75,7 @@ type
   TSettings = class
   private
     FConfigPathOverride: string;
+    FResolvedConfigPath: string;
     FLock: TCriticalSection;
     FFileLock: TCriticalSection;
     FExclusions: TStringList;
@@ -96,6 +97,10 @@ type
     FApplicationRules: TObjectList<TApplicationRule>;
     FLearning: TDictionary<string, TLearningEntry>;
     FAppLearning: TObjectDictionary<string, TDictionary<string, TLearningEntry>>;
+    FLearningStemIndex: TObjectDictionary<TDictionary<string, TLearningEntry>,
+      TDictionary<string, TLearningEntry>>;
+    FLearningFamilyIndex: TObjectDictionary<TDictionary<string, TLearningEntry>,
+      TDictionary<Integer, TLearningEntry>>;
     FLearningStamp: Integer;
     FSoundOnRussianInput: Boolean;
     FSoundOnSwitch: Boolean;
@@ -192,6 +197,11 @@ type
     procedure SetDefaults;
     procedure SetDefaultsUnlocked;
     function LoadJsonFile(const APath: string): Boolean;
+    procedure SaveToFileInternal(APreserveBackup: Boolean);
+    procedure InvalidateLearningIndex(ADict: TDictionary<string, TLearningEntry>);
+    procedure EnsureLearningIndex(ADict: TDictionary<string, TLearningEntry>;
+      out AStemMap: TDictionary<string, TLearningEntry>;
+      out AFamilyMap: TDictionary<Integer, TLearningEntry>);
     procedure BoundDictionary(ADict: TDictionary<string, TLearningEntry>);
     procedure BoundLearning;
     function AppDictionary(const AProcess: string;
@@ -460,6 +470,10 @@ begin
   FApplicationRules := TObjectList<TApplicationRule>.Create(True);
   FLearning := TDictionary<string, TLearningEntry>.Create;
   FAppLearning := TObjectDictionary<string, TDictionary<string, TLearningEntry>>.Create([doOwnsValues]);
+  FLearningStemIndex := TObjectDictionary<TDictionary<string, TLearningEntry>,
+    TDictionary<string, TLearningEntry>>.Create([doOwnsValues]);
+  FLearningFamilyIndex := TObjectDictionary<TDictionary<string, TLearningEntry>,
+    TDictionary<Integer, TLearningEntry>>.Create([doOwnsValues]);
   SetDefaults;
 end;
 
@@ -469,6 +483,8 @@ begin
   try
     FLock.Acquire;
     try
+      FLearningFamilyIndex.Free;
+      FLearningStemIndex.Free;
       FAppLearning.Free;
       FLearning.Free;
       FApplicationRules.Free;
@@ -541,6 +557,8 @@ begin
   FApplicationRules.Clear;
   FLearning.Clear;
   FAppLearning.Clear;
+  FLearningStemIndex.Clear;
+  FLearningFamilyIndex.Clear;
   FLearningStamp := 0;
 end;
 
@@ -567,11 +585,49 @@ begin
   end;
 end;
 
+function DirectoryIsWritable(const ADir: string): Boolean;
+var
+  Probe: string;
+  Handle: THandle;
+begin
+  Result := False;
+  if (ADir = '') or not TDirectory.Exists(ADir) then
+    Exit;
+  Probe := TPath.Combine(ADir, '.ghbdtn-write-' + IntToStr(GetCurrentProcessId) + '.tmp');
+  Handle := CreateFile(PChar(Probe), GENERIC_WRITE, 0, nil, CREATE_ALWAYS,
+    FILE_ATTRIBUTE_TEMPORARY or FILE_FLAG_DELETE_ON_CLOSE, 0);
+  if Handle <> INVALID_HANDLE_VALUE then
+  begin
+    CloseHandle(Handle);
+    Result := True;
+  end;
+end;
+
 function TSettings.GetConfigFilePath: string;
+var
+  ExeDir, AppDataDir: string;
 begin
   if FConfigPathOverride <> '' then
     Exit(FConfigPathOverride);
-  Result := TPath.Combine(ExtractFilePath(ParamStr(0)), 'config.json');
+  FLock.Acquire;
+  try
+    if FResolvedConfigPath <> '' then
+      Exit(FResolvedConfigPath);
+    ExeDir := ExtractFileDir(ParamStr(0));
+    if DirectoryIsWritable(ExeDir) then
+      FResolvedConfigPath := TPath.Combine(ExeDir, 'config.json')
+    else
+    begin
+      // Fall back to %APPDATA%\Ghbdtn when installed under a read-only folder
+      // such as Program Files.
+      AppDataDir := TPath.Combine(TPath.GetHomePath, 'Ghbdtn');
+      ForceDirectories(AppDataDir);
+      FResolvedConfigPath := TPath.Combine(AppDataDir, 'config.json');
+    end;
+    Result := FResolvedConfigPath;
+  finally
+    FLock.Release;
+  end;
 end;
 
 function TSettings.GetSoundOnRussianInput: Boolean;
@@ -1010,6 +1066,60 @@ begin
   try FHintOnFocusChange := AValue; finally FLock.Release; end;
 end;
 
+procedure TSettings.InvalidateLearningIndex(
+  ADict: TDictionary<string, TLearningEntry>);
+begin
+  if ADict = nil then
+    Exit;
+  FLearningStemIndex.Remove(ADict);
+  FLearningFamilyIndex.Remove(ADict);
+end;
+
+function EntryBeats(const ACandidate, ACurrent: TLearningEntry): Boolean;
+var
+  CandWeight, CurrWeight: Integer;
+begin
+  CandWeight := LearningEntryWeight(ACandidate);
+  CurrWeight := LearningEntryWeight(ACurrent);
+  Result := (CandWeight > CurrWeight) or
+    ((CandWeight = CurrWeight) and (ACandidate.Stamp > ACurrent.Stamp));
+end;
+
+procedure TSettings.EnsureLearningIndex(
+  ADict: TDictionary<string, TLearningEntry>;
+  out AStemMap: TDictionary<string, TLearningEntry>;
+  out AFamilyMap: TDictionary<Integer, TLearningEntry>);
+var
+  Pair: TPair<string, TLearningEntry>;
+  LowerKey, Stem: string;
+  FamId: Integer;
+  Existing: TLearningEntry;
+begin
+  if FLearningStemIndex.TryGetValue(ADict, AStemMap) and
+     FLearningFamilyIndex.TryGetValue(ADict, AFamilyMap) then
+    Exit;
+  AStemMap := TDictionary<string, TLearningEntry>.Create;
+  AFamilyMap := TDictionary<Integer, TLearningEntry>.Create;
+  for Pair in ADict do
+  begin
+    if not (LearningBlocksSwitch(Pair.Value) or LearningForcesSwitch(Pair.Value)) then
+      Continue;
+    LowerKey := Pair.Key.ToLower;
+    Stem := LearningWordStem(LowerKey);
+    if Length(Stem) >= MinLearningStemLength then
+      if (not AStemMap.TryGetValue(Stem, Existing)) or
+         EntryBeats(Pair.Value, Existing) then
+        AStemMap.AddOrSetValue(Stem, Pair.Value);
+    FamId := LearningFamilyId(LowerKey);
+    if FamId > 0 then
+      if (not AFamilyMap.TryGetValue(FamId, Existing)) or
+         EntryBeats(Pair.Value, Existing) then
+        AFamilyMap.AddOrSetValue(FamId, Pair.Value);
+  end;
+  FLearningStemIndex.AddOrSetValue(ADict, AStemMap);
+  FLearningFamilyIndex.AddOrSetValue(ADict, AFamilyMap);
+end;
+
 procedure TSettings.BoundDictionary(ADict: TDictionary<string, TLearningEntry>);
 var
   Pair: TPair<string, TLearningEntry>;
@@ -1017,9 +1127,11 @@ var
   VictimWeight: Integer;
   VictimStamp: Integer;
   Weight: Integer;
+  RemovedAny: Boolean;
 begin
   if ADict = nil then
     Exit;
+  RemovedAny := False;
   while ADict.Count > MaxLearningEntries do
   begin
     VictimKey := '';
@@ -1039,7 +1151,10 @@ begin
     if VictimKey = '' then
       Break;
     ADict.Remove(VictimKey);
+    RemovedAny := True;
   end;
+  if RemovedAny then
+    InvalidateLearningIndex(ADict);
 end;
 
 procedure TSettings.BoundLearning;
@@ -1068,8 +1183,11 @@ end;
 function TSettings.FindPromoted(ADict: TDictionary<string, TLearningEntry>;
   const AWord: string; out AEntry: TLearningEntry): Boolean;
 var
-  Pair: TPair<string, TLearningEntry>;
-  BestWeight, Weight: Integer;
+  StemMap: TDictionary<string, TLearningEntry>;
+  FamilyMap: TDictionary<Integer, TLearningEntry>;
+  LowerWord, Stem: string;
+  FamId: Integer;
+  Best: TLearningEntry;
   Have: Boolean;
 begin
   Result := False;
@@ -1078,24 +1196,29 @@ begin
   if ADict.TryGetValue(AWord, AEntry) and
      (LearningBlocksSwitch(AEntry) or LearningForcesSwitch(AEntry)) then
     Exit(True);
+  EnsureLearningIndex(ADict, StemMap, FamilyMap);
   Have := False;
-  BestWeight := -1;
-  for Pair in ADict do
+  Best := Default(TLearningEntry);
+  LowerWord := AWord.ToLower;
+  Stem := LearningWordStem(LowerWord);
+  if (Length(Stem) >= MinLearningStemLength) and
+     StemMap.TryGetValue(Stem, AEntry) then
   begin
-    if not LearnedFormsMatch(Pair.Key, AWord) then
-      Continue;
-    if not (LearningBlocksSwitch(Pair.Value) or LearningForcesSwitch(Pair.Value)) then
-      Continue;
-    Weight := LearningEntryWeight(Pair.Value);
-    if (not Have) or (Weight > BestWeight) or
-       ((Weight = BestWeight) and (Pair.Value.Stamp > AEntry.Stamp)) then
+    Best := AEntry;
+    Have := True;
+  end;
+  FamId := LearningFamilyId(LowerWord);
+  if (FamId > 0) and FamilyMap.TryGetValue(FamId, AEntry) then
+    if (not Have) or EntryBeats(AEntry, Best) then
     begin
-      AEntry := Pair.Value;
-      BestWeight := Weight;
+      Best := AEntry;
       Have := True;
     end;
+  if Have then
+  begin
+    AEntry := Best;
+    Result := True;
   end;
-  Result := Have;
 end;
 
 procedure TSettings.StoreLearningUnlocked(const AWord: string;
@@ -1128,6 +1251,7 @@ begin
   Inc(FLearningStamp);
   Entry.Stamp := FLearningStamp;
   Dict.AddOrSetValue(Key, Entry);
+  InvalidateLearningIndex(Dict);
   BoundDictionary(Dict);
 end;
 
@@ -1249,24 +1373,26 @@ begin
       EarlyLettersMax);
     ReadHotkeys(Root, FHotkeys);
 
-    ArrayValue := Root.Values['CaseFixKept'] as TJSONArray;
-    if ArrayValue <> nil then
+    if Root.Values['CaseFixKept'] is TJSONArray then
+    begin
+      ArrayValue := TJSONArray(Root.Values['CaseFixKept']);
       for I := 0 to ArrayValue.Count - 1 do
         if (FCaseFixKept.Count < MaxCaseFixKept) and
            (FCaseFixKept.IndexOf(LowerCase(ArrayValue.Items[I].Value)) < 0) then
           FCaseFixKept.Add(LowerCase(ArrayValue.Items[I].Value));
+    end;
 
-    ArrayValue := Root.Values['Exclusions'] as TJSONArray;
-    if ArrayValue <> nil then
+    if Root.Values['Exclusions'] is TJSONArray then
     begin
+      ArrayValue := TJSONArray(Root.Values['Exclusions']);
       FExclusions.Clear;
       for I := 0 to ArrayValue.Count - 1 do
         FExclusions.Add(LowerCase(ArrayValue.Items[I].Value));
     end;
 
-    RulesObject := Root.Values['ApplicationRules'] as TJSONObject;
-    if RulesObject <> nil then
+    if Root.Values['ApplicationRules'] is TJSONObject then
     begin
+      RulesObject := TJSONObject(Root.Values['ApplicationRules']);
       FApplicationRules.Clear;
       for Pair in RulesObject do
       begin
@@ -1296,9 +1422,9 @@ begin
       end;
     end;
 
-    LearningObject := Root.Values['NeverSwitchLearning'] as TJSONObject;
-    if LearningObject <> nil then
+    if Root.Values['NeverSwitchLearning'] is TJSONObject then
     begin
+      LearningObject := TJSONObject(Root.Values['NeverSwitchLearning']);
       for Pair in LearningObject do
       begin
         Count := StrToIntDef(Pair.JsonValue.Value, 0);
@@ -1306,33 +1432,36 @@ begin
           StoreLearningUnlocked(Pair.JsonString.Value, Count, 0);
       end;
     end
-    else
+    else if Root.Values['NeverSwitchWords'] is TJSONArray then
     begin
-      ArrayValue := Root.Values['NeverSwitchWords'] as TJSONArray;
-      if ArrayValue <> nil then
-        for I := 0 to ArrayValue.Count - 1 do
-          StoreLearningUnlocked(ArrayValue.Items[I].Value,
-            LearningPromotionCount, 0);
+      ArrayValue := TJSONArray(Root.Values['NeverSwitchWords']);
+      for I := 0 to ArrayValue.Count - 1 do
+        StoreLearningUnlocked(ArrayValue.Items[I].Value,
+          LearningPromotionCount, 0);
     end;
 
-    LearningObject := Root.Values['PreferSwitchLearning'] as TJSONObject;
-    if LearningObject <> nil then
+    if Root.Values['PreferSwitchLearning'] is TJSONObject then
+    begin
+      LearningObject := TJSONObject(Root.Values['PreferSwitchLearning']);
       for Pair in LearningObject do
       begin
         Count := StrToIntDef(Pair.JsonValue.Value, 0);
         if Count > 0 then
           StoreLearningUnlocked(Pair.JsonString.Value, 0, Count);
       end;
+    end;
 
-    RulesObject := Root.Values['ApplicationLearning'] as TJSONObject;
-    if RulesObject <> nil then
+    if Root.Values['ApplicationLearning'] is TJSONObject then
+    begin
+      RulesObject := TJSONObject(Root.Values['ApplicationLearning']);
       for Pair in RulesObject do
       begin
         if not (Pair.JsonValue is TJSONObject) then
           Continue;
         RuleObject := TJSONObject(Pair.JsonValue);
-        LearningObject := RuleObject.Values['Never'] as TJSONObject;
-        if LearningObject <> nil then
+        if RuleObject.Values['Never'] is TJSONObject then
+        begin
+          LearningObject := TJSONObject(RuleObject.Values['Never']);
           for I := 0 to LearningObject.Count - 1 do
           begin
             Count := StrToIntDef(LearningObject.Pairs[I].JsonValue.Value, 0);
@@ -1340,8 +1469,10 @@ begin
               StoreLearningUnlocked(LearningObject.Pairs[I].JsonString.Value,
                 Count, 0, Pair.JsonString.Value);
           end;
-        LearningObject := RuleObject.Values['Prefer'] as TJSONObject;
-        if LearningObject <> nil then
+        end;
+        if RuleObject.Values['Prefer'] is TJSONObject then
+        begin
+          LearningObject := TJSONObject(RuleObject.Values['Prefer']);
           for I := 0 to LearningObject.Count - 1 do
           begin
             Count := StrToIntDef(LearningObject.Pairs[I].JsonValue.Value, 0);
@@ -1349,7 +1480,9 @@ begin
               StoreLearningUnlocked(LearningObject.Pairs[I].JsonString.Value,
                 0, Count, Pair.JsonString.Value);
           end;
+        end;
       end;
+    end;
     BoundLearning;
     Result := True;
     finally
@@ -1360,66 +1493,113 @@ begin
   end;
 end;
 
+procedure WriteUtf8NoBomFlushed(const APath, AText: string);
+var
+  Bytes: TBytes;
+  Stream: TFileStream;
+begin
+  Bytes := TEncoding.UTF8.GetBytes(AText);
+  Stream := TFileStream.Create(APath, fmCreate);
+  try
+    if Length(Bytes) > 0 then
+      Stream.WriteBuffer(Bytes[0], Length(Bytes));
+    FlushFileBuffers(Stream.Handle);
+  finally
+    Stream.Free;
+  end;
+end;
+
 procedure TSettings.LoadFromFile;
 var
   Path, BackupPath, CorruptPath: string;
+  MovedCorrupt: Boolean;
+
+  procedure TrySaveLoaded(APreserveBackup: Boolean);
+  begin
+    try
+      SaveToFileInternal(APreserveBackup);
+    except
+      // Startup should continue with the in-memory settings even if the config
+      // folder is temporarily unwritable.
+      on E: Exception do
+        LogDiagnostic(dlError, deSettingsSaveFailed, ExceptionErrorCode(E),
+          E.Message);
+    end;
+  end;
+
 begin
   FFileLock.Acquire;
   try
-  Path := GetConfigFilePath;
-  BackupPath := Path + '.bak';
-  if not FileExists(Path) then
-  begin
+    Path := GetConfigFilePath;
+    BackupPath := Path + '.bak';
+    if not FileExists(Path) then
+    begin
+      try
+        if FileExists(BackupPath) and LoadJsonFile(BackupPath) then
+        begin
+          LogDiagnostic(dlInfo, deSettingsRecovered);
+          TrySaveLoaded(False);
+          Exit;
+        end;
+      except
+        on E: Exception do
+          LogDiagnostic(dlError, deSettingsLoadFailed, ExceptionErrorCode(E),
+            E.Message);
+      end;
+      SetDefaults;
+      TrySaveLoaded(True);
+      Exit;
+    end;
+    try
+      if LoadJsonFile(Path) then
+        Exit;
+    except
+      on E: Exception do
+        LogDiagnostic(dlError, deSettingsLoadFailed, ExceptionErrorCode(E),
+          E.Message);
+    end;
+
+    CorruptPath := ChangeFileExt(Path, '') + '.corrupt-' +
+      FormatDateTime('yyyymmdd-hhnnss', Now) + '.json';
+    MovedCorrupt := False;
+    try
+      TFile.Move(Path, CorruptPath);
+      MovedCorrupt := True;
+    except
+      on E: Exception do
+        LogDiagnostic(dlError, deSettingsLoadFailed, ExceptionErrorCode(E),
+          E.Message);
+    end;
     try
       if FileExists(BackupPath) and LoadJsonFile(BackupPath) then
       begin
         LogDiagnostic(dlInfo, deSettingsRecovered);
-        SaveToFile;
+        // When the corrupt primary could not be moved away, do not overwrite
+        // the good .bak with the corrupt file during ReplaceFile.
+        TrySaveLoaded(MovedCorrupt);
         Exit;
       end;
     except
       on E: Exception do
-        LogDiagnostic(dlError, deSettingsLoadFailed, E.HelpContext);
+        LogDiagnostic(dlError, deSettingsLoadFailed, ExceptionErrorCode(E),
+          E.Message);
     end;
     SetDefaults;
-    SaveToFile;
-    Exit;
-  end;
-  try
-    if LoadJsonFile(Path) then
-      Exit;
-  except
-    on E: Exception do
-      LogDiagnostic(dlError, deSettingsLoadFailed, E.HelpContext);
-  end;
-
-  CorruptPath := ChangeFileExt(Path, '') + '.corrupt-' +
-    FormatDateTime('yyyymmdd-hhnnss', Now) + '.json';
-  try
-    TFile.Move(Path, CorruptPath);
-  except
-    on E: Exception do
-      LogDiagnostic(dlError, deSettingsLoadFailed, E.HelpContext);
-  end;
-  try
-    if FileExists(BackupPath) and LoadJsonFile(BackupPath) then
-    begin
-      LogDiagnostic(dlInfo, deSettingsRecovered);
-      SaveToFile;
-      Exit;
-    end;
-  except
-    on E: Exception do
-      LogDiagnostic(dlError, deSettingsLoadFailed, E.HelpContext);
-  end;
-  SetDefaults;
-  SaveToFile;
+    TrySaveLoaded(MovedCorrupt);
   finally
     FFileLock.Release;
   end;
 end;
 
 procedure TSettings.SaveToFile;
+begin
+  SaveToFileInternal(True);
+end;
+
+procedure TSettings.SaveToFileInternal(APreserveBackup: Boolean);
+const
+  ReplaceAttempts = 3;
+  ReplaceRetryMs = 25;
 var
   Root, RulesObject, RuleObject, LearningObject, PreferObject, AppRoot,
     AppObject: TJSONObject;
@@ -1427,12 +1607,17 @@ var
   Rule: TApplicationRule;
   Pair: TPair<string, TLearningEntry>;
   AppPair: TPair<string, TDictionary<string, TLearningEntry>>;
-  I: Integer;
-  Path, TempPath, BackupPath: string;
+  I, Attempt: Integer;
+  Path, TempPath, BackupPath, Dir: string;
+  BackupPtr: PChar;
+  Replaced: Boolean;
 begin
   FFileLock.Acquire;
   try
   Path := GetConfigFilePath;
+  Dir := ExtractFileDir(Path);
+  if (Dir <> '') and not TDirectory.Exists(Dir) then
+    ForceDirectories(Dir);
   TempPath := Path + '.tmp';
   BackupPath := Path + '.bak';
   Root := TJSONObject.Create;
@@ -1546,20 +1731,36 @@ begin
     end;
 
     try
-      TFile.WriteAllText(TempPath, Root.Format(2), TEncoding.UTF8);
-      if FileExists(Path) then
+      WriteUtf8NoBomFlushed(TempPath, Root.Format(2));
+      if APreserveBackup then
+        BackupPtr := PChar(BackupPath)
+      else
+        BackupPtr := nil;
+      for Attempt := 1 to ReplaceAttempts do
       begin
-        if not ReplaceFile(PChar(Path), PChar(TempPath), PChar(BackupPath),
-          REPLACEFILE_WRITE_THROUGH, nil, nil) then
-          RaiseLastOSError;
-      end
-      else if not MoveFileEx(PChar(TempPath), PChar(Path),
-        MOVEFILE_WRITE_THROUGH) then
+        if FileExists(Path) then
+        begin
+          Replaced := ReplaceFile(PChar(Path), PChar(TempPath), BackupPtr,
+            REPLACEFILE_WRITE_THROUGH, nil, nil);
+          if not Replaced then
+            Replaced := MoveFileEx(PChar(TempPath), PChar(Path),
+              MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH);
+        end
+        else
+          Replaced := MoveFileEx(PChar(TempPath), PChar(Path),
+            MOVEFILE_WRITE_THROUGH);
+        if Replaced then
+          Break;
+        if Attempt < ReplaceAttempts then
+          Sleep(ReplaceRetryMs);
+      end;
+      if not Replaced then
         RaiseLastOSError;
     except
       on E: Exception do
       begin
-        LogDiagnostic(dlError, deSettingsSaveFailed, E.HelpContext);
+        LogDiagnostic(dlError, deSettingsSaveFailed, ExceptionErrorCode(E),
+          E.Message);
         raise;
       end;
     end;
@@ -1570,7 +1771,8 @@ begin
         TFile.Delete(TempPath);
       except
         on E: Exception do
-          LogDiagnostic(dlError, deSettingsSaveFailed, E.HelpContext);
+          LogDiagnostic(dlError, deSettingsSaveFailed, ExceptionErrorCode(E),
+            E.Message);
       end;
   end;
   finally
@@ -1788,14 +1990,30 @@ end;
 procedure TSettings.RemoveApplicationRule(const AProcessName: string);
 var
   I: Integer;
-  Pattern: string;
+  Pattern, BaseName: string;
+  Removed: Boolean;
 begin
-  Pattern := LowerCase(ExtractFileName(AProcessName));
+  Pattern := LowerCase(Trim(AProcessName));
+  if Pattern = '' then
+    Exit;
+  Removed := False;
   FLock.Acquire;
   try
     for I := FApplicationRules.Count - 1 downto 0 do
       if SameText(FApplicationRules[I].Pattern, Pattern) then
+      begin
         FApplicationRules.Delete(I);
+        Removed := True;
+      end;
+    // Allow removing an exe-only rule when a full process path is passed.
+    if (not Removed) and (Pos('*', Pattern) = 0) and (Pos('?', Pattern) = 0) then
+    begin
+      BaseName := LowerCase(ExtractFileName(Pattern));
+      if (BaseName <> '') and (BaseName <> Pattern) then
+        for I := FApplicationRules.Count - 1 downto 0 do
+          if SameText(FApplicationRules[I].Pattern, BaseName) then
+            FApplicationRules.Delete(I);
+    end;
   finally
     FLock.Release;
   end;
@@ -1918,6 +2136,7 @@ begin
         Inc(FLearningStamp);
         Entry.Stamp := FLearningStamp;
         Dict.AddOrSetValue(Key, Entry);
+        InvalidateLearningIndex(Dict);
       end;
       Exit;
     end;
@@ -1926,6 +2145,7 @@ begin
       if Exists then
       begin
         Dict.Remove(Key);
+        InvalidateLearningIndex(Dict);
         if (ProcessKey <> '') and (Dict.Count = 0) then
           FAppLearning.Remove(ProcessKey);
         Result := True;
@@ -1937,6 +2157,7 @@ begin
     Inc(FLearningStamp);
     Updated.Stamp := FLearningStamp;
     Dict.AddOrSetValue(Key, Updated);
+    InvalidateLearningIndex(Dict);
     BoundDictionary(Dict);
     Result := True;
   finally
@@ -1994,10 +2215,14 @@ begin
   try
     ProcessKey := LowerCase(ExtractFileName(AProcess));
     if ProcessKey = '' then
-      FLearning.Remove(Key)
+    begin
+      FLearning.Remove(Key);
+      InvalidateLearningIndex(FLearning);
+    end
     else if FAppLearning.TryGetValue(ProcessKey, Dict) then
     begin
       Dict.Remove(Key);
+      InvalidateLearningIndex(Dict);
       if Dict.Count = 0 then
         FAppLearning.Remove(ProcessKey);
     end;
@@ -2026,6 +2251,8 @@ begin
   try
     FLearning.Clear;
     FAppLearning.Clear;
+    FLearningStemIndex.Clear;
+    FLearningFamilyIndex.Clear;
   finally
     FLock.Release;
   end;

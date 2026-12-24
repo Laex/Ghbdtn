@@ -40,6 +40,20 @@ function RequestUntilConfirmed(const ARequest: TProc;
 function SwitchForegroundLayoutConfirmed(ALang: TLangKind;
   ATimeoutMs: Cardinal): Boolean;
 
+{ Shared character predicates so every module agrees on Cyrillic (including
+  Ё/ё), ASCII Latin and Russian-letter punctuation keys. }
+function IsCyrillicLetter(C: Char): Boolean; inline;
+function IsLatinLetter(C: Char): Boolean; inline;
+function IsShiftedRussianLetterKey(C: Char): Boolean; inline;
+{ Folds 'ё' to 'е' and 'Ё' to 'Е' without allocating when absent. }
+function FoldYo(const AText: string): string;
+
+{ Directional conversion between English and Russian layouts. Handles the six
+  characters shared by both tables (. , ; : " ?) unambiguously when AFromLang
+  is known; falls back to ConvertCharSwap for lkUnknown. }
+function ConvertChar(AChar: Char; AFromLang: TLangKind): Char;
+function ConvertString(const AText: string; AFromLang: TLangKind): string;
+
 function ConvertCharSwap(AChar: Char): Char;
 function ConvertStringSwap(const AText: string): string;
 function MapVirtualKeyToChar(VKCode: DWORD; IsShift: Boolean; ALang: TLangKind): Char;
@@ -64,6 +78,44 @@ const
     $41, $53, $44, $46, $47, $48, $4A, $4B, $4C, VK_OEM_1, VK_OEM_7,
     $5A, $58, $43, $56, $42, $4E, $4D, VK_OEM_COMMA, VK_OEM_PERIOD, VK_OEM_2, VK_OEM_3
   );
+
+function IsCyrillicLetter(C: Char): Boolean;
+begin
+  Result := ((C >= 'А') and (C <= 'я')) or (C = 'Ё') or (C = 'ё');
+end;
+
+function IsLatinLetter(C: Char): Boolean;
+begin
+  Result := ((C >= 'a') and (C <= 'z')) or ((C >= 'A') and (C <= 'Z'));
+end;
+
+function IsShiftedRussianLetterKey(C: Char): Boolean;
+begin
+  Result := CharInSet(C, [':', '<', '>', '"', '{', '}', '~']);
+end;
+
+function FoldYo(const AText: string): string;
+var
+  I: Integer;
+  HasYo: Boolean;
+begin
+  HasYo := False;
+  for I := 1 to Length(AText) do
+    if (AText[I] = 'ё') or (AText[I] = 'Ё') then
+    begin
+      HasYo := True;
+      Break;
+    end;
+  if not HasYo then
+    Exit(AText);
+  Result := AText;
+  UniqueString(Result);
+  for I := 1 to Length(Result) do
+    if Result[I] = 'ё' then
+      Result[I] := 'е'
+    else if Result[I] = 'Ё' then
+      Result[I] := 'Е';
+end;
 
 function GetForegroundKeyboardLayout: HKL;
 var
@@ -146,15 +198,23 @@ end;
 
 function GetHKLForLang(ALang: TLangKind): HKL;
 var
+  Count, I: Integer;
+  Layouts: array[0..31] of HKL;
   TargetID: string;
 begin
-  case ALang of
-    lkRU: TargetID := '00000419';
-    lkEN: TargetID := '00000409';
-  else
+  if not (ALang in [lkRU, lkEN]) then
     Exit(0);
-  end;
-  Result := LoadKeyboardLayout(PChar(TargetID), KLF_ACTIVATE);
+  // Prefer an already installed layout (for example EN-GB $0809) without
+  // mutating the thread's own active layout via KLF_ACTIVATE.
+  Count := GetKeyboardLayoutList(Length(Layouts), Layouts[0]);
+  for I := 0 to Count - 1 do
+    if HKLToLangKind(Layouts[I]) = ALang then
+      Exit(Layouts[I]);
+  if ALang = lkRU then
+    TargetID := '00000419'
+  else
+    TargetID := '00000409';
+  Result := LoadKeyboardLayout(PChar(TargetID), 0);
 end;
 
 procedure SwitchForegroundKeyboardLayout(ATargetLang: TLangKind);
@@ -236,6 +296,43 @@ begin
     end, SwitchAttempts);
 end;
 
+function ConvertChar(AChar: Char; AFromLang: TLangKind): Char;
+var
+  Idx: Integer;
+begin
+  Result := AChar;
+  if AFromLang = lkEN then
+  begin
+    Idx := Pos(AChar, EnLower);
+    if Idx > 0 then
+      Exit(RuLower[Idx]);
+    Idx := Pos(AChar, EnUpper);
+    if Idx > 0 then
+      Exit(RuUpper[Idx]);
+    Exit;
+  end;
+  if AFromLang = lkRU then
+  begin
+    Idx := Pos(AChar, RuLower);
+    if Idx > 0 then
+      Exit(EnLower[Idx]);
+    Idx := Pos(AChar, RuUpper);
+    if Idx > 0 then
+      Exit(EnUpper[Idx]);
+    Exit;
+  end;
+  Result := ConvertCharSwap(AChar);
+end;
+
+function ConvertString(const AText: string; AFromLang: TLangKind): string;
+var
+  I: Integer;
+begin
+  SetLength(Result, Length(AText));
+  for I := 1 to Length(AText) do
+    Result[I] := ConvertChar(AText[I], AFromLang);
+end;
+
 function ConvertCharSwap(AChar: Char): Char;
 var
   Idx: Integer;
@@ -314,6 +411,15 @@ begin
       Exit('+')
     else
       Exit('=');
+  end;
+  if VKCode = VK_OEM_5 then
+  begin
+    if not IsShift then
+      Exit('\');
+    if ALang = lkRU then
+      Exit('/')
+    else
+      Exit('|');
   end;
 
   if (VKCode >= Ord('0')) and (VKCode <= Ord('9')) then

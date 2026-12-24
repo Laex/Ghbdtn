@@ -6,7 +6,11 @@ uses
   System.SysUtils,
   DUnitX.Loggers.Console,
   DUnitX.TestFramework,
-  Ghbdtn.Tests.Core in 'Ghbdtn.Tests.Core.pas';
+  Ghbdtn.Tests.Core in 'Ghbdtn.Tests.Core.pas',
+  Ghbdtn.Tests.Update in 'Ghbdtn.Tests.Update.pas',
+  Ghbdtn.Tests.Gestures in 'Ghbdtn.Tests.Gestures.pas',
+  Ghbdtn.Tests.Reliability in 'Ghbdtn.Tests.Reliability.pas',
+  Ghbdtn.Tests.Language in 'Ghbdtn.Tests.Language.pas';
 
 var
   Runner: ITestRunner;

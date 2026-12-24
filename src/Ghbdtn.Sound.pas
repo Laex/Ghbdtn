@@ -46,6 +46,7 @@ type
   end;
 
 var
+  SoundLock: TCriticalSection;
   SoundWorker: TSoundWorker;
 
 constructor TSoundWorker.Create;
@@ -147,6 +148,7 @@ var
   // between tones: reopening it for every 12 ms click lets the audio endpoint
   // power down in between, and the next click is then swallowed while it wakes.
   GDevice: HWAVEOUT;
+  GWaveEvent: THandle;
   GIdleHeader: TWaveHdr;
   GIdleBuffer: TBytes;
   GIdleActive: Boolean;
@@ -156,18 +158,34 @@ procedure StopIdleLoop;
 begin
   if not GIdleActive then
     Exit;
-  waveOutReset(GDevice);
-  waveOutUnprepareHeader(GDevice, @GIdleHeader, SizeOf(GIdleHeader));
+  if GDevice <> 0 then
+  begin
+    waveOutReset(GDevice);
+    waveOutUnprepareHeader(GDevice, @GIdleHeader, SizeOf(GIdleHeader));
+  end;
   GIdleActive := False;
 end;
 
 procedure CloseDevice;
+var
+  Res: MMRESULT;
 begin
-  if GDevice = 0 then
-    Exit;
-  StopIdleLoop;
-  waveOutClose(GDevice);
-  GDevice := 0;
+  if GDevice <> 0 then
+  begin
+    StopIdleLoop;
+    Res := waveOutClose(GDevice);
+    if Res = WAVERR_STILLPLAYING then
+    begin
+      waveOutReset(GDevice);
+      waveOutClose(GDevice);
+    end;
+    GDevice := 0;
+  end;
+  if GWaveEvent <> 0 then
+  begin
+    CloseHandle(GWaveEvent);
+    GWaveEvent := 0;
+  end;
 end;
 
 procedure StartIdleLoop;
@@ -199,6 +217,9 @@ var
 begin
   if GDevice <> 0 then
     Exit(True);
+  GWaveEvent := CreateEvent(nil, False, False, nil);
+  if GWaveEvent = 0 then
+    Exit(False);
   ZeroMemory(@Format, SizeOf(Format));
   Format.wFormatTag := WAVE_FORMAT_PCM;
   Format.nChannels := 1;
@@ -208,18 +229,23 @@ begin
   Format.nAvgBytesPerSec := SampleRate * 2;
   // WAVE_MAPPER opens the current default endpoint. The device is closed after
   // a quiet spell, so a switch from speakers to headphones is picked up then.
-  Result := waveOutOpen(@GDevice, WAVE_MAPPER, @Format, 0, 0, CALLBACK_NULL) =
-    MMSYSERR_NOERROR;
+  Result := waveOutOpen(@GDevice, WAVE_MAPPER, @Format, NativeUInt(GWaveEvent),
+    0, CALLBACK_EVENT) = MMSYSERR_NOERROR;
   if not Result then
+  begin
     GDevice := 0;
+    CloseHandle(GWaveEvent);
+    GWaveEvent := 0;
+  end;
 end;
 
-procedure PlaySamples(const ASamples: TBytes; ADurationMs: Integer);
+procedure PlaySamples(const ASamples: TBytes; ADurationMs: Integer;
+  AWorker: TSoundWorker);
 var
   Header: TWaveHdr;
-  Deadline: UInt64;
+  Deadline, NowTick, WaitMs: UInt64;
   Buffer: TBytes;
-  Cold: Boolean;
+  Cold, CloseAfter: Boolean;
   LeadIn: Integer;
 begin
   if Length(ASamples) < 2 then
@@ -247,37 +273,59 @@ begin
     CloseDevice;
     Exit;
   end;
+  CloseAfter := False;
   try
+    ResetEvent(GWaveEvent);
     if waveOutWrite(GDevice, @Header, SizeOf(Header)) <> MMSYSERR_NOERROR then
     begin
-      CloseDevice;
+      CloseAfter := True;
       Exit;
     end;
     Deadline := GetTickCount64 + Cardinal(ADurationMs) + 300;
     while ((Header.dwFlags and WHDR_DONE) = 0) and
-          (GetTickCount64 < Deadline) do
-      Sleep(2);
+          ((AWorker = nil) or not AWorker.Terminated) do
+    begin
+      NowTick := GetTickCount64;
+      if NowTick >= Deadline then
+        Break;
+      WaitMs := Deadline - NowTick;
+      if WaitMs > 25 then
+        WaitMs := 25;
+      WaitForSingleObject(GWaveEvent, DWORD(WaitMs));
+    end;
     if (Header.dwFlags and WHDR_DONE) = 0 then
       waveOutReset(GDevice);
   finally
+    // Always unprepare the stack-allocated header before closing the device.
     if GDevice <> 0 then
+    begin
+      if (Header.dwFlags and WHDR_DONE) = 0 then
+        waveOutReset(GDevice);
       waveOutUnprepareHeader(GDevice, @Header, SizeOf(Header));
+    end;
+    if CloseAfter then
+      CloseDevice;
   end;
+  if GDevice = 0 then
+    Exit;
   GLastPlayTick := GetTickCount64;
-  StartIdleLoop;
+  if (AWorker = nil) or not AWorker.Terminated then
+    StartIdleLoop;
 end;
 
-procedure PlayTone(AFrequency, ADurationMs, AVolume: Integer);
+procedure PlayTone(AFrequency, ADurationMs, AVolume: Integer;
+  AWorker: TSoundWorker);
 var
   Samples: TBytes;
 begin
   if (AFrequency <= 0) or (ADurationMs <= 0) or (AVolume <= 0) then
     Exit;
   AppendSegment(Samples, AFrequency, ADurationMs, AVolume);
-  PlaySamples(Samples, ADurationMs);
+  PlaySamples(Samples, ADurationMs, AWorker);
 end;
 
-procedure PlaySwitchTones(AToRussian: Boolean; AVolume: Integer);
+procedure PlaySwitchTones(AToRussian: Boolean; AVolume: Integer;
+  AWorker: TSoundWorker);
 const
   LowHz = 784;
   HighHz = 1175;
@@ -303,7 +351,7 @@ begin
   AppendSegment(Samples, FirstHz, ToneMs, AVolume);
   AppendSegment(Samples, 0, GapMs, AVolume);
   AppendSegment(Samples, SecondHz, ToneMs, AVolume);
-  PlaySamples(Samples, ToneMs + GapMs + ToneMs);
+  PlaySamples(Samples, ToneMs + GapMs + ToneMs, AWorker);
 end;
 
 procedure TSoundWorker.Execute;
@@ -311,10 +359,17 @@ var
   SwitchLang: TLangKind;
   DoClick: Boolean;
   SwitchVolume, ClickVolume: Integer;
+  WaitMs: Cardinal;
 begin
   while not Terminated do
   begin
-    FSignal.WaitFor(250);
+    // Sleep indefinitely while no audio endpoint is open so idle sound costs
+    // zero wakeups.
+    if GDevice <> 0 then
+      WaitMs := 250
+    else
+      WaitMs := INFINITE;
+    FSignal.WaitFor(WaitMs);
     FLock.Acquire;
     try
       SwitchLang := FSwitchLang;
@@ -326,10 +381,12 @@ begin
     finally
       FLock.Release;
     end;
+    if Terminated then
+      Break;
     if SwitchLang <> lkUnknown then
-      PlaySwitchTones(SwitchLang = lkRU, SwitchVolume)
+      PlaySwitchTones(SwitchLang = lkRU, SwitchVolume, Self)
     else if DoClick then
-      PlayTone(1800, 12, ClickVolume);
+      PlayTone(1800, 12, ClickVolume, Self);
     if (GDevice <> 0) and
        (GetTickCount64 - GLastPlayTick > DeviceIdleCloseMs) then
       CloseDevice;
@@ -352,44 +409,85 @@ end;
 
 procedure InitializeSound;
 begin
-  if SoundWorker <> nil then
+  if SoundLock = nil then
     Exit;
-  SoundWorker := TSoundWorker.Create;
-  SoundWorker.Start;
+  SoundLock.Acquire;
+  try
+    if SoundWorker <> nil then
+      Exit;
+    SoundWorker := TSoundWorker.Create;
+    SoundWorker.Start;
+  finally
+    SoundLock.Release;
+  end;
 end;
 
 procedure PlaySwitchBeep(ATarget: TLangKind);
 begin
-  if SoundWorker <> nil then
-    SoundWorker.QueueSwitch(ATarget, AppSettings.SoundVolume);
+  if SoundLock = nil then
+    Exit;
+  SoundLock.Acquire;
+  try
+    if SoundWorker <> nil then
+      SoundWorker.QueueSwitch(ATarget, AppSettings.SoundVolume);
+  finally
+    SoundLock.Release;
+  end;
 end;
 
 procedure PlaySoundPreview(AVolume: Integer);
 begin
-  if SoundWorker <> nil then
-    SoundWorker.QueueSwitch(lkRU, Min(Max(AVolume, 0), SoundVolumeMax));
+  if SoundLock = nil then
+    Exit;
+  SoundLock.Acquire;
+  try
+    if SoundWorker <> nil then
+      SoundWorker.QueueSwitch(lkRU, Min(Max(AVolume, 0), SoundVolumeMax));
+  finally
+    SoundLock.Release;
+  end;
 end;
 
 procedure PlayKeyClickRU;
 begin
-  if SoundWorker <> nil then
-    SoundWorker.QueueClick(AppSettings.SoundVolume);
+  if SoundLock = nil then
+    Exit;
+  SoundLock.Acquire;
+  try
+    if SoundWorker <> nil then
+      SoundWorker.QueueClick(AppSettings.SoundVolume);
+  finally
+    SoundLock.Release;
+  end;
 end;
 
 procedure ShutdownSound;
+var
+  Worker: TSoundWorker;
 begin
-  if SoundWorker = nil then
+  if SoundLock = nil then
     Exit;
-  SoundWorker.Shutdown;
-  SoundWorker.Free;
-  SoundWorker := nil;
+  SoundLock.Acquire;
+  try
+    Worker := SoundWorker;
+    SoundWorker := nil;
+  finally
+    SoundLock.Release;
+  end;
+  if Worker = nil then
+    Exit;
+  Worker.Shutdown;
+  Worker.Free;
 end;
 
 initialization
+  SoundLock := TCriticalSection.Create;
   SoundWorker := nil;
   GDevice := 0;
+  GWaveEvent := 0;
 
 finalization
   ShutdownSound;
+  FreeAndNil(SoundLock);
 
 end.

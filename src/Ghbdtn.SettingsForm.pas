@@ -9,13 +9,11 @@ implementation
 uses
   Winapi.Windows,
   Winapi.ShellAPI,
-  Winapi.Messages,
   System.SysUtils,
   System.Classes,
   System.Math,
   System.IOUtils,
   System.UITypes,
-  System.Generics.Collections,
   Vcl.Graphics,
   Vcl.Forms,
   Vcl.Controls,
@@ -23,843 +21,17 @@ uses
   Vcl.ComCtrls,
   Vcl.ExtCtrls,
   Vcl.Dialogs,
-  Winapi.GDIPAPI,
-  Winapi.GDIPOBJ,
   Ghbdtn.Analyzer,
+  Ghbdtn.AutoStart,
+  Ghbdtn.CaretHint,
   Ghbdtn.Diagnostics,
   Ghbdtn.Hotkeys,
-  Ghbdtn.Learning,
-  Ghbdtn.Settings,
-  Ghbdtn.AutoStart,
   Ghbdtn.LayoutIndicator,
-  Ghbdtn.Hook,
+  Ghbdtn.Settings,
+  Ghbdtn.SettingsControls,
+  Ghbdtn.SettingsDialogs,
   Ghbdtn.Sound,
   Ghbdtn.Update;
-
-type
-  TLearningRow = class
-    Process: string;
-    Word: string;
-  end;
-
-  TPatternRow = class
-    Pattern: string;
-  end;
-
-  TExclusionDialog = class
-  private
-    FList: TListBox;
-    FPattern: TEdit;
-    FDelete: TButton;
-    procedure Reload;
-    procedure AddClick(Sender: TObject);
-    procedure DeleteClick(Sender: TObject);
-  public
-    procedure Show;
-  end;
-
-  TRuleDialog = class
-  private
-    FList: TListBox;
-    FPattern: TEdit;
-    FAutoOverride: TCheckBox;
-    FAutoValue: TCheckBox;
-    FInputOverride: TCheckBox;
-    FInputValue: TCheckBox;
-    FSwitchOverride: TCheckBox;
-    FSwitchValue: TCheckBox;
-    FModeOverride: TCheckBox;
-    FMode: TRadioGroup;
-    FDelete: TButton;
-    procedure FreeRows;
-    procedure Reload;
-    procedure SelectClick(Sender: TObject);
-    procedure SaveClick(Sender: TObject);
-    procedure DeleteClick(Sender: TObject);
-  public
-    procedure Show;
-  end;
-
-  TLearningListDialog = class
-  private
-    FForm: TForm;
-    FList: TListBox;
-    FDelete: TButton;
-    FWord: TEdit;
-    FProcess: TEdit;
-    procedure FreeRows;
-    procedure Reload;
-    procedure DeleteClick(Sender: TObject);
-    procedure SelectClick(Sender: TObject);
-    procedure AddClick(Sender: TObject);
-  public
-    procedure Show;
-  end;
-
-function LearningPlace(const AProcess: string): string;
-begin
-  if (AProcess = '') or (AProcess = AllApplicationsLearning) then
-    Result := 'все приложения'
-  else
-    Result := AProcess;
-end;
-
-function LearningEffect(const AItem: TLearningView): string;
-begin
-  if AItem.Process = '' then
-    Result := 'не действует'
-  else if AItem.Forces then
-    Result := 'переключать'
-  else if AItem.Blocks then
-    Result := 'не переключать'
-  else
-    Result := 'ещё не действует';
-end;
-
-procedure TLearningListDialog.FreeRows;
-var
-  I: Integer;
-begin
-  for I := 0 to FList.Count - 1 do
-    FList.Items.Objects[I].Free;
-end;
-
-procedure TLearningListDialog.Reload;
-var
-  Item: TLearningView;
-  Row: TLearningRow;
-begin
-  FList.Items.BeginUpdate;
-  try
-    FreeRows;
-    FList.Clear;
-    for Item in AppSettings.ListLearning do
-    begin
-      Row := TLearningRow.Create;
-      Row.Process := Item.Process;
-      Row.Word := Item.Word;
-      FList.Items.AddObject(LearningPlace(Item.Process) + '  —  ' + Item.Word +
-        '  —  ' + LearningEffect(Item), Row);
-    end;
-  finally
-    FList.Items.EndUpdate;
-  end;
-  FDelete.Enabled := FList.Count > 0;
-  if FList.Count > 0 then
-    FList.ItemIndex := 0;
-end;
-
-procedure TLearningListDialog.DeleteClick(Sender: TObject);
-var
-  Row: TLearningRow;
-begin
-  if FList.ItemIndex < 0 then
-    Exit;
-  Row := TLearningRow(FList.Items.Objects[FList.ItemIndex]);
-  AppSettings.ForgetLearning(Row.Process, Row.Word);
-  AppSettings.SaveToFile;
-  Reload;
-end;
-
-procedure TLearningListDialog.SelectClick(Sender: TObject);
-begin
-  FDelete.Enabled := FList.ItemIndex >= 0;
-end;
-
-procedure TLearningListDialog.AddClick(Sender: TObject);
-var
-  Process: string;
-begin
-  Process := Trim(FProcess.Text);
-  AppSettings.PinLearning(Trim(FWord.Text), Process, TButton(Sender).Tag = 1);
-  AppSettings.SaveToFile;
-  Reload;
-end;
-
-procedure TLearningListDialog.Show;
-var
-  CloseButton, NeverButton, PreferButton: TButton;
-  WordLabel, ProcessLabel, HintLabel: TLabel;
-begin
-  FForm := TForm.CreateNew(nil);
-  try
-    FForm.Caption := 'Обучение';
-    FForm.BorderStyle := bsDialog;
-    FForm.Position := poScreenCenter;
-    FForm.ClientWidth := 560;
-    FForm.ClientHeight := 468;
-    FForm.Font.Name := 'Segoe UI';
-    FForm.Font.Height := -12;
-
-    FList := TListBox.Create(FForm);
-    FList.Parent := FForm;
-    FList.SetBounds(16, 16, 528, 248);
-    FList.OnClick := SelectClick;
-
-    WordLabel := TLabel.Create(FForm);
-    WordLabel.Parent := FForm;
-    WordLabel.Caption := 'Слово';
-    WordLabel.SetBounds(16, 274, 80, 16);
-
-    FWord := TEdit.Create(FForm);
-    FWord.Parent := FForm;
-    FWord.SetBounds(100, 270, 444, 24);
-
-    ProcessLabel := TLabel.Create(FForm);
-    ProcessLabel.Parent := FForm;
-    ProcessLabel.Caption := 'Приложение';
-    ProcessLabel.SetBounds(16, 306, 80, 16);
-
-    FProcess := TEdit.Create(FForm);
-    FProcess.Parent := FForm;
-    FProcess.SetBounds(100, 302, 444, 24);
-    if HookManager <> nil then
-      FProcess.Text := HookManager.CurrentLearningProcess;
-
-    HintLabel := TLabel.Create(FForm);
-    HintLabel.Parent := FForm;
-    HintLabel.Caption := 'Пустое приложение действует во всех, где нет своей записи';
-    HintLabel.SetBounds(100, 330, 444, 16);
-
-    NeverButton := TButton.Create(FForm);
-    NeverButton.Parent := FForm;
-    NeverButton.Caption := 'Не переключать';
-    NeverButton.SetBounds(16, 356, 140, 28);
-    NeverButton.Tag := 0;
-    NeverButton.OnClick := AddClick;
-
-    PreferButton := TButton.Create(FForm);
-    PreferButton.Parent := FForm;
-    PreferButton.Caption := 'Переключать';
-    PreferButton.SetBounds(164, 356, 120, 28);
-    PreferButton.Tag := 1;
-    PreferButton.OnClick := AddClick;
-
-    FDelete := TButton.Create(FForm);
-    FDelete.Parent := FForm;
-    FDelete.Caption := 'Удалить';
-    FDelete.SetBounds(16, 424, 100, 28);
-    FDelete.OnClick := DeleteClick;
-
-    CloseButton := TButton.Create(FForm);
-    CloseButton.Parent := FForm;
-    CloseButton.Caption := 'Закрыть';
-    CloseButton.SetBounds(444, 424, 100, 28);
-    CloseButton.Cancel := True;
-    CloseButton.ModalResult := mrClose;
-
-    Reload;
-    FForm.ShowModal;
-    FreeRows;
-  finally
-    FForm.Free;
-  end;
-end;
-
-procedure TExclusionDialog.Reload;
-var
-  Item: string;
-begin
-  FList.Items.BeginUpdate;
-  try
-    FList.Items.Clear;
-    for Item in AppSettings.ListExclusions do
-      FList.Items.Add(Item);
-  finally
-    FList.Items.EndUpdate;
-  end;
-  FDelete.Enabled := FList.Count > 0;
-  if FList.Count > 0 then
-    FList.ItemIndex := 0;
-end;
-
-procedure TExclusionDialog.AddClick(Sender: TObject);
-begin
-  AppSettings.AddExclusion(Trim(FPattern.Text));
-  AppSettings.SaveToFile;
-  FPattern.Text := '';
-  Reload;
-end;
-
-procedure TExclusionDialog.DeleteClick(Sender: TObject);
-begin
-  if FList.ItemIndex < 0 then
-    Exit;
-  AppSettings.RemoveExclusion(FList.Items[FList.ItemIndex]);
-  AppSettings.SaveToFile;
-  Reload;
-end;
-
-procedure TExclusionDialog.Show;
-var
-  Form: TForm;
-  AddButton, CloseButton: TButton;
-begin
-  Form := TForm.CreateNew(nil);
-  try
-    Form.Caption := 'Исключения';
-    Form.BorderStyle := bsDialog;
-    Form.Position := poScreenCenter;
-    Form.ClientWidth := 420;
-    Form.ClientHeight := 360;
-    Form.Font.Name := 'Segoe UI';
-    Form.Font.Height := -12;
-
-    FList := TListBox.Create(Form);
-    FList.Parent := Form;
-    FList.SetBounds(16, 16, 388, 240);
-
-    FPattern := TEdit.Create(Form);
-    FPattern.Parent := Form;
-    FPattern.SetBounds(16, 268, 388, 24);
-
-    AddButton := TButton.Create(Form);
-    AddButton.Parent := Form;
-    AddButton.Caption := 'Добавить';
-    AddButton.SetBounds(16, 308, 100, 28);
-    AddButton.OnClick := AddClick;
-
-    FDelete := TButton.Create(Form);
-    FDelete.Parent := Form;
-    FDelete.Caption := 'Удалить';
-    FDelete.SetBounds(124, 308, 100, 28);
-    FDelete.OnClick := DeleteClick;
-
-    CloseButton := TButton.Create(Form);
-    CloseButton.Parent := Form;
-    CloseButton.Caption := 'Закрыть';
-    CloseButton.SetBounds(304, 308, 100, 28);
-    CloseButton.Cancel := True;
-    CloseButton.ModalResult := mrClose;
-
-    Reload;
-    Form.ShowModal;
-  finally
-    Form.Free;
-  end;
-end;
-
-procedure EditExclusions;
-var
-  Dialog: TExclusionDialog;
-begin
-  Dialog := TExclusionDialog.Create;
-  try
-    Dialog.Show;
-  finally
-    Dialog.Free;
-  end;
-end;
-
-function ModeCaption(AMode: THeuristicMode): string;
-begin
-  case AMode of
-    hmCautious: Result := 'осторожный';
-    hmAggressive: Result := 'агрессивный';
-  else
-    Result := 'сбалансированный';
-  end;
-end;
-
-function RuleSummary(const ARule: TApplicationRuleView): string;
-begin
-  Result := ARule.Pattern;
-  if ARule.HasAutoSwitch then
-  begin
-    if ARule.AutoSwitchEnabled then
-      Result := Result + ', авто'
-    else
-      Result := Result + ', без авто';
-  end;
-  if ARule.HasHeuristicMode then
-    Result := Result + ', ' + ModeCaption(ARule.HeuristicMode);
-end;
-
-procedure TRuleDialog.FreeRows;
-  var
-    I: Integer;
-  begin
-    for I := 0 to FList.Count - 1 do
-      FList.Items.Objects[I].Free;
-  end;
-
-procedure TRuleDialog.Reload;
-  var
-    Rule: TApplicationRuleView;
-    Row: TPatternRow;
-  begin
-    FList.Items.BeginUpdate;
-    try
-      FreeRows;
-      FList.Clear;
-      for Rule in AppSettings.ListApplicationRules do
-      begin
-        Row := TPatternRow.Create;
-        Row.Pattern := Rule.Pattern;
-        FList.Items.AddObject(RuleSummary(Rule), Row);
-      end;
-    finally
-      FList.Items.EndUpdate;
-    end;
-    FDelete.Enabled := FList.Count > 0;
-    if FList.Count > 0 then
-      FList.ItemIndex := 0;
-end;
-
-procedure TRuleDialog.SelectClick(Sender: TObject);
-  var
-    Rules: TArray<TApplicationRuleView>;
-    Rule: TApplicationRuleView;
-    Row: TPatternRow;
-  begin
-    FDelete.Enabled := FList.ItemIndex >= 0;
-    if (FList.ItemIndex < 0) or (FList.Items.Objects[FList.ItemIndex] = nil) then
-      Exit;
-    Row := TPatternRow(FList.Items.Objects[FList.ItemIndex]);
-    FPattern.Text := Row.Pattern;
-    Rules := AppSettings.ListApplicationRules;
-    for Rule in Rules do
-      if SameText(Rule.Pattern, Row.Pattern) then
-      begin
-        FAutoOverride.Checked := Rule.HasAutoSwitch;
-        FAutoValue.Checked := Rule.AutoSwitchEnabled;
-        FInputOverride.Checked := Rule.HasSoundOnRussianInput;
-        FInputValue.Checked := Rule.SoundOnRussianInput;
-        FSwitchOverride.Checked := Rule.HasSoundOnSwitch;
-        FSwitchValue.Checked := Rule.SoundOnSwitch;
-        FModeOverride.Checked := Rule.HasHeuristicMode;
-        FMode.ItemIndex := Ord(Rule.HeuristicMode);
-        Break;
-      end;
-end;
-
-procedure TRuleDialog.SaveClick(Sender: TObject);
-  var
-    Name: string;
-  begin
-    Name := Trim(FPattern.Text);
-    if Name = '' then
-      Exit;
-    if FMode.ItemIndex < 0 then
-      FMode.ItemIndex := Ord(hmBalanced);
-    if not FAutoOverride.Checked and not FInputOverride.Checked and
-       not FSwitchOverride.Checked and not FModeOverride.Checked then
-      AppSettings.RemoveApplicationRule(Name)
-    else
-      AppSettings.SetApplicationRuleOverrides(Name,
-        FAutoOverride.Checked, FAutoValue.Checked,
-        FInputOverride.Checked, FInputValue.Checked,
-        FSwitchOverride.Checked, FSwitchValue.Checked,
-        FModeOverride.Checked, THeuristicMode(FMode.ItemIndex));
-    AppSettings.SaveToFile;
-    Reload;
-end;
-
-procedure TRuleDialog.DeleteClick(Sender: TObject);
-  var
-    Row: TPatternRow;
-  begin
-    if FList.ItemIndex < 0 then
-      Exit;
-    Row := TPatternRow(FList.Items.Objects[FList.ItemIndex]);
-    AppSettings.RemoveApplicationRule(Row.Pattern);
-    AppSettings.SaveToFile;
-    Reload;
-end;
-
-procedure TRuleDialog.Show;
-var
-  Form: TForm;
-  SaveButton, CloseButton: TButton;
-begin
-  Form := TForm.CreateNew(nil);
-  try
-    Form.Caption := 'Правила приложений';
-    Form.BorderStyle := bsDialog;
-    Form.Position := poScreenCenter;
-    Form.ClientWidth := 460;
-    Form.ClientHeight := 520;
-    Form.Font.Name := 'Segoe UI';
-    Form.Font.Height := -12;
-
-    FList := TListBox.Create(Form);
-    FList.Parent := Form;
-    FList.SetBounds(16, 16, 428, 140);
-    FList.OnClick := SelectClick;
-
-    FPattern := TEdit.Create(Form);
-    FPattern.Parent := Form;
-    FPattern.SetBounds(16, 164, 428, 24);
-
-    FAutoOverride := TCheckBox.Create(Form);
-    FAutoOverride.Parent := Form;
-    FAutoOverride.Caption := 'Своё автопереключение';
-    FAutoOverride.SetBounds(16, 200, 220, 20);
-    FAutoValue := TCheckBox.Create(Form);
-    FAutoValue.Parent := Form;
-    FAutoValue.Caption := 'Включено';
-    FAutoValue.SetBounds(250, 200, 160, 20);
-
-    FInputOverride := TCheckBox.Create(Form);
-    FInputOverride.Parent := Form;
-    FInputOverride.Caption := 'Свой звук ввода RU';
-    FInputOverride.SetBounds(16, 228, 220, 20);
-    FInputValue := TCheckBox.Create(Form);
-    FInputValue.Parent := Form;
-    FInputValue.Caption := 'Включено';
-    FInputValue.SetBounds(250, 228, 160, 20);
-
-    FSwitchOverride := TCheckBox.Create(Form);
-    FSwitchOverride.Parent := Form;
-    FSwitchOverride.Caption := 'Свой звук переключения';
-    FSwitchOverride.SetBounds(16, 256, 220, 20);
-    FSwitchValue := TCheckBox.Create(Form);
-    FSwitchValue.Parent := Form;
-    FSwitchValue.Caption := 'Включено';
-    FSwitchValue.SetBounds(250, 256, 160, 20);
-
-    FModeOverride := TCheckBox.Create(Form);
-    FModeOverride.Parent := Form;
-    FModeOverride.Caption := 'Свой режим эвристики';
-    FModeOverride.SetBounds(16, 284, 220, 20);
-
-    FMode := TRadioGroup.Create(Form);
-    FMode.Parent := Form;
-    FMode.Caption := 'Эвристика';
-    FMode.SetBounds(16, 312, 428, 78);
-    FMode.Items.Add('Осторожный');
-    FMode.Items.Add('Сбалансированный');
-    FMode.Items.Add('Агрессивный');
-    FMode.ItemIndex := 1;
-
-    SaveButton := TButton.Create(Form);
-    SaveButton.Parent := Form;
-    SaveButton.Caption := 'Сохранить';
-    SaveButton.SetBounds(16, 476, 110, 28);
-    SaveButton.OnClick := SaveClick;
-
-    FDelete := TButton.Create(Form);
-    FDelete.Parent := Form;
-    FDelete.Caption := 'Удалить';
-    FDelete.SetBounds(134, 476, 100, 28);
-    FDelete.OnClick := DeleteClick;
-
-    CloseButton := TButton.Create(Form);
-    CloseButton.Parent := Form;
-    CloseButton.Caption := 'Закрыть';
-    CloseButton.SetBounds(344, 476, 100, 28);
-    CloseButton.Cancel := True;
-    CloseButton.ModalResult := mrClose;
-
-    Reload;
-    Form.ShowModal;
-    FreeRows;
-  finally
-    Form.Free;
-  end;
-end;
-
-procedure EditApplicationRules;
-var
-  Dialog: TRuleDialog;
-begin
-  Dialog := TRuleDialog.Create;
-  try
-    Dialog.Show;
-  finally
-    Dialog.Free;
-  end;
-end;
-
-type
-  // A flat on/off switch drawn with GDI+: a filled accent track with a white
-  // thumb when on, an outlined track with a dark thumb when off.
-  TSwitch = class(TCustomControl)
-  private
-    FOn: Boolean;
-    FHot: Boolean;
-    procedure SetOn(AValue: Boolean);
-    procedure CMMouseEnter(var Message: TMessage); message CM_MOUSEENTER;
-    procedure CMMouseLeave(var Message: TMessage); message CM_MOUSELEAVE;
-    procedure CMEnabledChanged(var Message: TMessage); message CM_ENABLEDCHANGED;
-    procedure WMSetFocus(var Message: TWMSetFocus); message WM_SETFOCUS;
-    procedure WMKillFocus(var Message: TWMKillFocus); message WM_KILLFOCUS;
-    procedure WMGetDlgCode(var Message: TWMGetDlgCode); message WM_GETDLGCODE;
-  protected
-    procedure Paint; override;
-    procedure Click; override;
-    procedure KeyDown(var Key: Word; Shift: TShiftState); override;
-    procedure MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
-  public
-    constructor Create(AOwner: TComponent); override;
-    property Checked: Boolean read FOn write SetOn;
-  end;
-
-constructor TSwitch.Create(AOwner: TComponent);
-begin
-  inherited Create(AOwner);
-  ControlStyle := ControlStyle - [csOpaque] + [csSetCaption];
-  TabStop := True;
-  Cursor := crHandPoint;
-  DoubleBuffered := True;
-  Width := 46;
-  Height := 24;
-end;
-
-procedure TSwitch.SetOn(AValue: Boolean);
-begin
-  if FOn = AValue then
-    Exit;
-  FOn := AValue;
-  Invalidate;
-end;
-
-procedure TSwitch.Click;
-begin
-  if Enabled then
-    SetOn(not FOn);
-  inherited Click;
-end;
-
-procedure TSwitch.MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
-begin
-  if CanFocus then
-    SetFocus;
-  inherited MouseDown(Button, Shift, X, Y);
-end;
-
-procedure TSwitch.KeyDown(var Key: Word; Shift: TShiftState);
-begin
-  if Key = VK_SPACE then
-  begin
-    Click;
-    Key := 0;
-  end;
-  inherited KeyDown(Key, Shift);
-end;
-
-procedure TSwitch.CMMouseEnter(var Message: TMessage);
-begin
-  FHot := True;
-  Invalidate;
-end;
-
-procedure TSwitch.CMMouseLeave(var Message: TMessage);
-begin
-  FHot := False;
-  Invalidate;
-end;
-
-procedure TSwitch.CMEnabledChanged(var Message: TMessage);
-begin
-  inherited;
-  Invalidate;
-end;
-
-procedure TSwitch.WMSetFocus(var Message: TWMSetFocus);
-begin
-  inherited;
-  Invalidate;
-end;
-
-procedure TSwitch.WMKillFocus(var Message: TWMKillFocus);
-begin
-  inherited;
-  Invalidate;
-end;
-
-procedure TSwitch.WMGetDlgCode(var Message: TWMGetDlgCode);
-begin
-  Message.Result := DLGC_WANTARROWS;
-end;
-
-procedure TSwitch.Paint;
-var
-  G: TGPGraphics;
-  Fill, Thumb: TGPSolidBrush;
-  Pen: TGPPen;
-  Path: TGPGraphicsPath;
-  TrackW, TrackH, ThumbD, ThumbX, Pad: Single;
-  Accent, Ink: Cardinal;
-
-  procedure RoundTrack(X, Y, W, H: Single);
-  begin
-    Path.Reset;
-    Path.AddArc(X, Y, H, H, 90, 180);
-    Path.AddArc(X + W - H, Y, H, H, 270, 180);
-    Path.CloseFigure;
-  end;
-
-begin
-  Canvas.Brush.Color := Color;
-  Canvas.FillRect(ClientRect);
-  G := TGPGraphics.Create(Canvas.Handle);
-  Path := TGPGraphicsPath.Create;
-  try
-    G.SetSmoothingMode(SmoothingModeAntiAlias);
-    TrackW := Width - 3;
-    TrackH := Height - 4;
-    Pad := 1.5;
-    Accent := MakeColor(255, 0, 103, 192);
-    Ink := MakeColor(255, 90, 90, 90);
-    if not Enabled then
-    begin
-      Accent := MakeColor(255, 160, 160, 160);
-      Ink := MakeColor(255, 170, 170, 170);
-    end
-    else if FHot and not FOn then
-      Ink := MakeColor(255, 32, 32, 32);
-    RoundTrack(Pad, 2, TrackW, TrackH);
-    if FOn then
-    begin
-      Fill := TGPSolidBrush.Create(Accent);
-      try
-        G.FillPath(Fill, Path);
-      finally
-        Fill.Free;
-      end;
-      ThumbD := TrackH - 8;
-      ThumbX := Pad + TrackW - TrackH + 4;
-      Thumb := TGPSolidBrush.Create(MakeColor(255, 255, 255, 255));
-    end
-    else
-    begin
-      Pen := TGPPen.Create(Ink, 1.5);
-      try
-        G.DrawPath(Pen, Path);
-      finally
-        Pen.Free;
-      end;
-      ThumbD := TrackH - 11;
-      ThumbX := Pad + 5.5;
-      Thumb := TGPSolidBrush.Create(Ink);
-    end;
-    try
-      G.FillEllipse(Thumb, ThumbX, 2 + (TrackH - ThumbD) / 2, ThumbD, ThumbD);
-    finally
-      Thumb.Free;
-    end;
-    if Focused then
-    begin
-      Pen := TGPPen.Create(MakeColor(255, 0, 0, 0), 1);
-      try
-        Pen.SetDashStyle(DashStyleDot);
-        G.DrawRectangle(Pen, 0.5, 0.5, Width - 2, Height - 2);
-      finally
-        Pen.Free;
-      end;
-    end;
-  finally
-    Path.Free;
-    G.Free;
-  end;
-end;
-
-type
-  { Shows the combination assigned to a command and takes a new one from the
-    keyboard. Backspace or Delete removes the assignment. }
-  THotkeyBox = class(TCustomEdit)
-  private
-    FAction: TAppAction;
-    FHotkey: THotkey;
-    FOnAssign: TNotifyEvent;
-    procedure SetHotkey(const AValue: THotkey);
-    procedure SetCapturing(AValue: Boolean);
-  protected
-    procedure DoEnter; override;
-    procedure DoExit; override;
-    procedure KeyDown(var Key: Word; Shift: TShiftState); override;
-    procedure KeyPress(var Key: Char); override;
-  public
-    constructor Create(AOwner: TComponent); override;
-    destructor Destroy; override;
-    property Action: TAppAction read FAction write FAction;
-    property Hotkey: THotkey read FHotkey write SetHotkey;
-    property OnAssign: TNotifyEvent read FOnAssign write FOnAssign;
-  end;
-
-constructor THotkeyBox.Create(AOwner: TComponent);
-begin
-  inherited Create(AOwner);
-  ReadOnly := True;
-  SetHotkey(NoHotkey);
-end;
-
-destructor THotkeyBox.Destroy;
-begin
-  SetCapturing(False);
-  inherited Destroy;
-end;
-
-procedure THotkeyBox.SetHotkey(const AValue: THotkey);
-begin
-  FHotkey := AValue;
-  if FHotkey.Key = 0 then
-    Text := 'не назначено'
-  else
-    Text := HotkeyToText(FHotkey);
-end;
-
-procedure THotkeyBox.SetCapturing(AValue: Boolean);
-begin
-  if HookManager <> nil then
-    HookManager.CapturingHotkey := AValue;
-end;
-
-procedure THotkeyBox.DoEnter;
-begin
-  inherited DoEnter;
-  SetCapturing(True);
-end;
-
-procedure THotkeyBox.DoExit;
-begin
-  SetCapturing(False);
-  inherited DoExit;
-end;
-
-procedure THotkeyBox.KeyDown(var Key: Word; Shift: TShiftState);
-var
-  Modifiers: THotkeyModifiers;
-  Pressed: THotkey;
-begin
-  Modifiers := [];
-  if ssCtrl in Shift then
-    Include(Modifiers, hmCtrl);
-  if ssAlt in Shift then
-    Include(Modifiers, hmAlt);
-  if ssShift in Shift then
-    Include(Modifiers, hmShift);
-  if (GetKeyState(VK_LWIN) < 0) or (GetKeyState(VK_RWIN) < 0) then
-    Include(Modifiers, hmWin);
-  // Tab, Enter, Esc and Alt+F4 keep their meaning in the dialog.
-  if IsModifierKey(Key) or
-     ((Key in [VK_TAB, VK_RETURN, VK_ESCAPE]) and
-      (Modifiers * [hmCtrl, hmAlt, hmWin] = [])) or
-     ((Key = VK_F4) and (Modifiers = [hmAlt])) then
-  begin
-    inherited KeyDown(Key, Shift);
-    Exit;
-  end;
-  Pressed := MakeHotkey(Key, Modifiers);
-  Key := 0;
-  if (Modifiers = []) and (Pressed.Key in [VK_BACK, VK_DELETE]) then
-    Pressed := NoHotkey
-  else if not IsAssignableHotkey(Pressed) then
-  begin
-    Text := 'нужен Ctrl, Alt или Win';
-    Exit;
-  end;
-  SetHotkey(Pressed);
-  if Assigned(FOnAssign) then
-    FOnAssign(Self);
-end;
-
-procedure THotkeyBox.KeyPress(var Key: Char);
-begin
-  if Key <> #9 then
-    Key := #0;
-end;
 
 const
   HotkeyCaptions: array[TAppAction] of string = (
@@ -873,7 +45,6 @@ const
     'Из транслита',
     'Пауза');
 
-const
   // Layout values are in pixels at 96 DPI and scaled by the form.
   PageMargin = 24;
   RowHeight = 36;
@@ -960,7 +131,7 @@ type
     procedure ApplyClick(Sender: TObject);
     procedure OkClick(Sender: TObject);
     procedure LoadValues;
-    procedure ApplyValues;
+    function ApplyValues: Boolean;
     procedure ResetLearningClick(Sender: TObject);
     procedure LearningListClick(Sender: TObject);
     procedure ExclusionsClick(Sender: TObject);
@@ -968,19 +139,25 @@ type
     procedure ResetDiagnosticsClick(Sender: TObject);
     procedure OpenLogClick(Sender: TObject);
     procedure OpenConfigClick(Sender: TObject);
+{$IFDEF GHBDTN_UPDATE}
     procedure CheckUpdatesClick(Sender: TObject);
+{$ENDIF}
   public
     constructor Create(AOwner: TComponent); override;
   end;
 
+var
+  ActiveSettingsForm: TfrmSettings;
+
 function DiagnosticsLogPath: string;
 begin
-  Result := TPath.Combine(ExtractFilePath(ParamStr(0)), 'diagnostics.log');
+  Result := TPath.Combine(ExtractFilePath(AppSettings.ConfigFilePath),
+    'diagnostics.log');
 end;
 
 function TfrmSettings.S(AValue: Integer): Integer;
 begin
-  Result := MulDiv(AValue, FDpi, 96);
+  Result := ScaleDpi(AValue, FDpi);
 end;
 
 function TfrmSettings.AddSection(AParent: TWinControl; var AY: Integer;
@@ -1200,14 +377,23 @@ begin
   Inc(ALeftY, S(38));
 
   AddSection(ALeft, ALeftY, 'Программа');
+{$IFDEF GHBDTN_UPDATE}
   First := AddButton(ALeft, 'Открыть config.json', X, ALeftY, OpenConfigClick);
   AddButton(ALeft, 'Проверить обновления', First.BoundsRect.Right + S(8),
     ALeftY, CheckUpdatesClick);
+{$ELSE}
+  AddButton(ALeft, 'Открыть config.json', X, ALeftY, OpenConfigClick);
+{$ENDIF}
   Inc(ALeftY, S(38));
 
   AddSection(ARight, ARightY, 'Диагностика');
+{$IFDEF RELEASE}
+  FDiagnostics := AddCombo(ARight, ARightY, 'Журнал',
+    ['Выключен', 'Ошибки']);
+{$ELSE}
   FDiagnostics := AddCombo(ARight, ARightY, 'Журнал',
     ['Выключен', 'Ошибки', 'Информация', 'Подробно']);
+{$ENDIF}
   First := AddButton(ARight, 'Открыть журнал', X, ARightY, OpenLogClick);
   AddButton(ARight, 'Очистить журнал', First.BoundsRect.Right + S(8),
     ARightY, ResetDiagnosticsClick);
@@ -1300,11 +486,14 @@ begin
   ShowHotkeys;
 end;
 
-{ A page is two columns of rows. Returns the height its rows need. }
+{ A page is two columns inside a borderless scroll box so high-DPI or short
+  screens can still reach every row while the dialog never grows past the
+  work area. }
 function TfrmSettings.AddPage(const ACaption: string;
   ABuild: TPageBuilder): Integer;
 var
   Sheet: TTabSheet;
+  Scroller: TScrollBox;
   Area: TRect;
   W, LeftY, RightY: Integer;
   LeftColumn, RightColumn: TPanel;
@@ -1312,15 +501,20 @@ begin
   Sheet := TTabSheet.Create(Self);
   Sheet.PageControl := FTabs;
   Sheet.Caption := ACaption;
+  Scroller := TScrollBox.Create(Self);
+  Scroller.Parent := Sheet;
+  Scroller.Align := alClient;
+  Scroller.BorderStyle := bsNone;
+  Scroller.Color := clWindow;
+  Scroller.HorzScrollBar.Visible := False;
+  Scroller.VertScrollBar.Tracking := True;
   Area := TTabsCracker(FTabs).DisplayRect;
   W := Area.Right - Area.Left;
-  LeftColumn := AddColumn(Sheet, 0, W div 2);
-  RightColumn := AddColumn(Sheet, W div 2, W - W div 2);
+  LeftColumn := AddColumn(Scroller, 0, W div 2);
+  RightColumn := AddColumn(Scroller, W div 2, W - W div 2);
   LeftY := 0;
   RightY := 0;
   ABuild(LeftColumn, RightColumn, LeftY, RightY);
-  // A column is a window and hides whatever lies under it, so it ends where
-  // its rows end.
   LeftColumn.Height := LeftY;
   RightColumn.Height := RightY;
   Result := Max(LeftY, RightY);
@@ -1328,16 +522,14 @@ end;
 
 constructor TfrmSettings.Create(AOwner: TComponent);
 var
-  Content, Chrome: Integer;
+  Content, Chrome, MaxHeight, FrameHeight: Integer;
   Area: TRect;
   Version: string;
   VersionLabel: TLabel;
   OkButton, CancelButton: TButton;
 begin
   inherited CreateNew(AOwner);
-  FDpi := GetDpiForSystem;
-  if FDpi < 96 then
-    FDpi := 96;
+  FDpi := CurrentSystemDpi;
   Caption := 'Настройки Ghbdtn';
   BorderStyle := bsSingle;
   BorderIcons := [biSystemMenu];
@@ -1362,15 +554,15 @@ begin
   FTabs.Align := alClient;
   FTabs.HandleNeeded;
 
-  // Every page is laid out for the same width; the dialog is as tall as the
-  // longest page, so no page needs a scroll bar.
   Content := AddPage('Исправления', BuildCorrections);
   Content := Max(Content, AddPage('Ввод и подсказки', BuildInput));
   Content := Max(Content, AddPage('Горячие клавиши', BuildHotkeys));
   Content := Max(Content, AddPage('Слова и сервис', BuildService));
   Area := TTabsCracker(FTabs).DisplayRect;
   Chrome := FTabs.Height - (Area.Bottom - Area.Top);
-  ClientHeight := Content + Chrome + S(8) + S(ButtonBarHeight);
+  FrameHeight := Height - ClientHeight;
+  MaxHeight := Screen.WorkAreaHeight - FrameHeight - S(24);
+  ClientHeight := Min(Content + Chrome + S(8) + S(ButtonBarHeight), MaxHeight);
 
   Version := AppVersionString;
   if Version <> '' then
@@ -1417,6 +609,8 @@ procedure TfrmSettings.LoadValues;
     ASwitch.Checked := AValue;
   end;
 
+var
+  DiagIdx: Integer;
 begin
   SetOn(FAutoSwitch, AppSettings.AutoSwitchEnabled);
   SetOn(FSoundRU, AppSettings.SoundOnRussianInput);
@@ -1449,12 +643,15 @@ begin
   SetOn(FHintOnFocus, AppSettings.HintOnFocusChange);
   FMode.ItemIndex := Ord(AppSettings.HeuristicMode);
   FHintMode.ItemIndex := Ord(AppSettings.CaretHintMode);
-  FDiagnostics.ItemIndex := Ord(AppSettings.DiagnosticsLevel);
+  DiagIdx := Ord(AppSettings.DiagnosticsLevel);
+  if DiagIdx >= FDiagnostics.Items.Count then
+    DiagIdx := FDiagnostics.Items.Count - 1;
+  FDiagnostics.ItemIndex := DiagIdx;
   FHotkeys := AppSettings.Hotkeys;
   ShowHotkeys;
 end;
 
-procedure TfrmSettings.ApplyValues;
+function TfrmSettings.ApplyValues: Boolean;
 begin
   AppSettings.AutoSwitchEnabled := FAutoSwitch.Checked;
   AppSettings.SoundOnRussianInput := FSoundRU.Checked;
@@ -1495,10 +692,11 @@ begin
   if FDiagnostics.ItemIndex >= 0 then
     AppSettings.DiagnosticsLevel := TDiagnosticsLevel(FDiagnostics.ItemIndex);
   AppSettings.Hotkeys := FHotkeys;
-  AppSettings.SaveToFile;
+  Result := SaveSettingsWithFeedback;
   ApplyAutoStart(AppSettings.AutoStart);
   ApplySystemIndicatorHidden(AppSettings.HideSystemIndicator);
   ConfigureDiagnostics(DiagnosticsLogPath, AppSettings.DiagnosticsLevel);
+  RefreshCaretIndicators;
 end;
 
 procedure TfrmSettings.ApplyClick(Sender: TObject);
@@ -1508,8 +706,8 @@ end;
 
 procedure TfrmSettings.OkClick(Sender: TObject);
 begin
-  ApplyValues;
-  ModalResult := mrOk;
+  if ApplyValues then
+    ModalResult := mrOk;
 end;
 
 procedure TfrmSettings.ExclusionsClick(Sender: TObject);
@@ -1523,15 +721,8 @@ begin
 end;
 
 procedure TfrmSettings.LearningListClick(Sender: TObject);
-var
-  Dialog: TLearningListDialog;
 begin
-  Dialog := TLearningListDialog.Create;
-  try
-    Dialog.Show;
-  finally
-    Dialog.Free;
-  end;
+  EditLearningList;
 end;
 
 procedure TfrmSettings.ResetLearningClick(Sender: TObject);
@@ -1540,7 +731,7 @@ begin
      mtConfirmation, [mbYes, mbNo], 0) <> mrYes then
     Exit;
   AppSettings.ResetLearning;
-  AppSettings.SaveToFile;
+  SaveSettingsWithFeedback;
 end;
 
 procedure TfrmSettings.ResetDiagnosticsClick(Sender: TObject);
@@ -1562,19 +753,30 @@ begin
     SW_SHOWNORMAL);
 end;
 
+{$IFDEF GHBDTN_UPDATE}
 procedure TfrmSettings.CheckUpdatesClick(Sender: TObject);
 begin
   CheckForUpdatesNow;
 end;
+{$ENDIF}
 
 function EditAppSettings: Boolean;
 var
   Dialog: TfrmSettings;
 begin
+  if ActiveSettingsForm <> nil then
+  begin
+    if IsIconic(ActiveSettingsForm.Handle) then
+      ShowWindow(ActiveSettingsForm.Handle, SW_RESTORE);
+    SetForegroundWindow(ActiveSettingsForm.Handle);
+    Exit(False);
+  end;
   Dialog := TfrmSettings.Create(Application);
+  ActiveSettingsForm := Dialog;
   try
     Result := Dialog.ShowModal = mrOk;
   finally
+    ActiveSettingsForm := nil;
     Dialog.Free;
   end;
 end;

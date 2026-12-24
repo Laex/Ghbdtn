@@ -28,6 +28,7 @@ const
   BackupValue = 'InputIndicatorBackup';
   // Stored in place of a number when the indicator value did not exist.
   BackupAbsent = 'absent';
+  TraySettingsParam = 'TraySettings';
 
 function ReadBackup(AReg: TRegistry; const AKey: string;
   out ABackup: string): Boolean;
@@ -83,6 +84,7 @@ procedure ApplyIndicatorState(AHide: Boolean; const AIndicatorKey,
 var
   Reg: TRegistry;
   Backup: string;
+  BackupReady: Boolean;
 begin
   Reg := TRegistry.Create(KEY_READ or KEY_WRITE);
   try
@@ -90,17 +92,21 @@ begin
     try
       if AHide then
       begin
-        if not ReadBackup(Reg, ABackupKey, Backup) then
+        BackupReady := ReadBackup(Reg, ABackupKey, Backup);
+        if not BackupReady then
         begin
           Backup := CurrentIndicatorState(Reg, AIndicatorKey);
           if Reg.OpenKey(ABackupKey, True) then
           try
             Reg.WriteString(BackupValue, Backup);
+            BackupReady := True;
           finally
             Reg.CloseKey;
           end;
         end;
-        WriteIndicator(Reg, AIndicatorKey, '0');
+        // Do not hide the indicator unless its previous state is safely saved.
+        if BackupReady then
+          WriteIndicator(Reg, AIndicatorKey, '0');
       end
       else if ReadBackup(Reg, ABackupKey, Backup) then
       begin
@@ -126,7 +132,6 @@ var
   Reg: TRegistry;
   Backup: string;
   Changed: Boolean;
-  Reply: DWORD_PTR;
 begin
   Changed := True;
   Reg := TRegistry.Create(KEY_READ);
@@ -148,9 +153,10 @@ begin
   end;
   ApplyIndicatorState(AHide, IndicatorKey, BackupKey);
   if Changed then
-    // The shell rereads its notification area settings on this notification.
-    SendMessageTimeout(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
-      LPARAM(PChar('TraySettings')), SMTO_ABORTIFHUNG, 1000, @Reply);
+    // SendNotifyMessage does not block the main thread (which hosts the
+    // keyboard hook) on hung top-level windows.
+    SendNotifyMessage(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+      LPARAM(PChar(TraySettingsParam)));
 end;
 
 end.

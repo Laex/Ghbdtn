@@ -24,6 +24,13 @@ function IsNewerVersion(const ACandidate, ACurrent: string): Boolean;
 function ParseLatestReleaseJson(const AJson: string;
   out ARelease: TUpdateRelease): Boolean;
 function ParseChecksumText(const AText, AFileName: string): string;
+function IsValidSha256(const AHash: string): Boolean;
+function IsAllowedUpdateUrl(const AUrl: string): Boolean;
+function IsAllowedPackageEntry(const ARelativePath: string): Boolean;
+function ExtractUpdate(const AZipFile, AStagingDir: string;
+  out AError: string): Boolean;
+function ApplyStagedUpdate(const AStagingDir, AAppDir: string;
+  out AError: string): Boolean;
 function AppVersionString: string;
 
 { The replacement process is started while this one still owns the
@@ -73,10 +80,35 @@ const
   cWaitPidSwitch = '--wait-pid';
   cCheckUpdateSwitch = '--check-update';
   cUpdateMarkerName = 'Ghbdtn.update';
+  cMaxRedirects = 5;
+  cMaxPackageBytes = Int64(64) * 1024 * 1024;
+  cMaxExtractedBytes = Int64(128) * 1024 * 1024;
+  cMaxPackageFiles = 64;
+  cAllowedHosts: array[0..4] of string = (
+    'github.com',
+    'api.github.com',
+    'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com',
+    'codeload.github.com'
+  );
+
+type
+  TDownloadGuard = class
+  private
+    FMaxBytes: Int64;
+    FExceeded: Boolean;
+  public
+    constructor Create(AMaxBytes: Int64);
+    procedure ReceiveData(const Sender: TObject; AContentLength: Int64;
+      AReadCount: Int64; var AAbort: Boolean);
+    property Exceeded: Boolean read FExceeded;
+  end;
 
 var
   GCheckStarted: Integer;
   GCancel: Integer;
+  GPromptLock: TCriticalSection;
+  GPromptEvent: TEvent;
 
 function Cancelled: Boolean;
 begin
@@ -86,6 +118,95 @@ end;
 procedure CancelUpdateCheck;
 begin
   TInterlocked.Exchange(GCancel, 1);
+  if GPromptLock <> nil then
+  begin
+    GPromptLock.Acquire;
+    try
+      if GPromptEvent <> nil then
+        GPromptEvent.SetEvent;
+    finally
+      GPromptLock.Release;
+    end;
+  end;
+end;
+
+constructor TDownloadGuard.Create(AMaxBytes: Int64);
+begin
+  inherited Create;
+  FMaxBytes := AMaxBytes;
+  FExceeded := False;
+end;
+
+procedure TDownloadGuard.ReceiveData(const Sender: TObject;
+  AContentLength, AReadCount: Int64; var AAbort: Boolean);
+begin
+  if Cancelled then
+  begin
+    AAbort := True;
+    Exit;
+  end;
+  if (FMaxBytes > 0) and
+     (((AContentLength > 0) and (AContentLength > FMaxBytes)) or
+      (AReadCount > FMaxBytes)) then
+  begin
+    FExceeded := True;
+    AAbort := True;
+  end;
+end;
+
+function IsValidSha256(const AHash: string): Boolean;
+var
+  I: Integer;
+begin
+  if Length(AHash) <> 64 then
+    Exit(False);
+  for I := 1 to 64 do
+    if not CharInSet(AHash[I], ['0'..'9', 'a'..'f', 'A'..'F']) then
+      Exit(False);
+  Result := True;
+end;
+
+function IsAllowedUpdateUrl(const AUrl: string): Boolean;
+var
+  Uri: TURI;
+  Host, Allowed: string;
+begin
+  Result := False;
+  if Trim(AUrl) = '' then
+    Exit;
+  try
+    Uri := TURI.Create(AUrl);
+  except
+    Exit;
+  end;
+  if not SameText(Uri.Scheme, 'https') then
+    Exit;
+  Host := LowerCase(Uri.Host);
+  if Host = '' then
+    Exit;
+  for Allowed in cAllowedHosts do
+    if Host = Allowed then
+      Exit(True);
+end;
+
+function IsAllowedPackageEntry(const ARelativePath: string): Boolean;
+var
+  Norm, Name, Ext: string;
+begin
+  Result := False;
+  Norm := StringReplace(Trim(ARelativePath), '/', PathDelim, [rfReplaceAll]);
+  if Norm = '' then
+    Exit;
+  // Never allow a release package to overwrite user config or backup files.
+  Name := ExtractFileName(Norm);
+  if (Name = '') or SameText(Name, 'config.json') or
+     Name.StartsWith('config.json.', True) then
+    Exit;
+  if SameText(Norm, cExeName) then
+    Exit(True);
+  Ext := LowerCase(ExtractFileExt(Name));
+  Result := (Ext = '.dll') or (Ext = '.pdb') or (Ext = '.txt') or
+    (Ext = '.md') or SameText(Name, 'LICENSE');
 end;
 
 function TryParseVersion(const AText: string;
@@ -237,8 +358,6 @@ function ParseChecksumText(const AText, AFileName: string): string;
 var
   Line, Hash, Rest: string;
   Lines: TArray<string>;
-  I: Integer;
-  Ok: Boolean;
 begin
   Result := '';
   Lines := AText.Replace(#13, '').Split([#10]);
@@ -249,11 +368,7 @@ begin
       Continue;
     Rest := Trim(Copy(Hash, 65, MaxInt));
     Hash := LowerCase(Copy(Hash, 1, 64));
-    Ok := True;
-    for I := 1 to 64 do
-      if not CharInSet(Hash[I], ['0'..'9', 'a'..'f']) then
-        Ok := False;
-    if not Ok then
+    if not IsValidSha256(Hash) then
       Continue;
     if Rest.StartsWith('*') then
       Rest := Copy(Rest, 2, MaxInt);
@@ -270,12 +385,61 @@ begin
     Result.UserAgent := Result.UserAgent + '/' + AppVersionString;
   Result.ConnectionTimeout := 15000;
   Result.ResponseTimeout := AResponseTimeoutMs;
-  Result.HandleRedirects := True;
+  // Redirects are followed manually so every hop is checked against the HTTPS
+  // allowlist and cannot downgrade to HTTP.
+  Result.HandleRedirects := False;
+end;
+
+{ Follows up to cMaxRedirects HTTPS redirects while keeping every hop within
+  the GitHub host allowlist. }
+function SafeHttpGet(AHttp: THTTPClient; const AUrl: string;
+  AStream: TStream; const AHeaders: TNetHeaders;
+  out AResp: IHTTPResponse; out AError: string): Boolean;
+var
+  CurrentUrl, NextUrl: string;
+  Hops: Integer;
+begin
+  Result := False;
+  AResp := nil;
+  AError := '';
+  CurrentUrl := AUrl;
+  for Hops := 0 to cMaxRedirects do
+  begin
+    if Cancelled then
+      Exit;
+    if not IsAllowedUpdateUrl(CurrentUrl) then
+    begin
+      AError := 'untrusted update URL';
+      Exit;
+    end;
+    if AStream <> nil then
+    begin
+      AStream.Position := 0;
+      AStream.Size := 0;
+    end;
+    AResp := AHttp.Get(CurrentUrl, AStream, AHeaders);
+    if (AResp.StatusCode = 301) or (AResp.StatusCode = 302) or
+       (AResp.StatusCode = 303) or (AResp.StatusCode = 307) or
+       (AResp.StatusCode = 308) then
+    begin
+      NextUrl := Trim(AResp.HeaderValue['Location']);
+      if NextUrl = '' then
+      begin
+        AError := Format('HTTP %d without Location', [AResp.StatusCode]);
+        Exit;
+      end;
+      CurrentUrl := NextUrl;
+      Continue;
+    end;
+    Exit(True);
+  end;
+  AError := 'too many redirects';
 end;
 
 function FetchLatestRelease(out ARelease: TUpdateRelease; out AError: string): Boolean;
 var
   Http: THTTPClient;
+  Guard: TDownloadGuard;
   Resp: IHTTPResponse;
   Url: string;
 begin
@@ -284,10 +448,19 @@ begin
   ARelease := Default(TUpdateRelease);
   Url := Format('https://api.github.com/repos/%s/releases/latest', [cUpdateRepo]);
   Http := NewHttpClient(20000);
+  Guard := TDownloadGuard.Create(2 * 1024 * 1024);
   try
+    Http.OnReceiveData := Guard.ReceiveData;
     try
-      Resp := Http.Get(Url, nil,
-        [TNetHeader.Create('Accept', 'application/vnd.github+json')]);
+      if not SafeHttpGet(Http, Url, nil,
+        [TNetHeader.Create('Accept', 'application/vnd.github+json')],
+        Resp, AError) then
+        Exit;
+      if Guard.Exceeded then
+      begin
+        AError := 'GitHub response is too large';
+        Exit;
+      end;
       if Resp.StatusCode <> 200 then
       begin
         AError := Format('GitHub: HTTP %d', [Resp.StatusCode]);
@@ -295,12 +468,18 @@ begin
       end;
       Result := ParseLatestReleaseJson(Resp.ContentAsString(TEncoding.UTF8), ARelease);
       if not Result then
-        AError := 'GitHub: no suitable release package';
+        AError := 'GitHub: no suitable release package'
+      else if not IsAllowedUpdateUrl(ARelease.AssetUrl) then
+      begin
+        Result := False;
+        AError := 'GitHub: untrusted asset URL';
+      end;
     except
       on E: Exception do
         AError := E.Message;
     end;
   finally
+    Guard.Free;
     Http.Free;
   end;
 end;
@@ -314,19 +493,25 @@ function FetchChecksum(const ARelease: TUpdateRelease; out AHash,
   AError: string): Boolean;
 var
   Http: THTTPClient;
+  Guard: TDownloadGuard;
   Resp: IHTTPResponse;
 begin
-  AHash := ARelease.AssetSha256;
+  AHash := '';
   AError := '';
-  if AHash <> '' then
+  if IsValidSha256(ARelease.AssetSha256) then
+  begin
+    AHash := LowerCase(ARelease.AssetSha256);
     Exit(True);
+  end;
   if ARelease.ChecksumUrl <> '' then
   begin
     Http := NewHttpClient(20000);
+    Guard := TDownloadGuard.Create(256 * 1024);
     try
+      Http.OnReceiveData := Guard.ReceiveData;
       try
-        Resp := Http.Get(ARelease.ChecksumUrl);
-        if Resp.StatusCode = 200 then
+        if SafeHttpGet(Http, ARelease.ChecksumUrl, nil, nil, Resp, AError) and
+           (Resp.StatusCode = 200) and not Guard.Exceeded then
           AHash := ParseChecksumText(Resp.ContentAsString(TEncoding.UTF8),
             ARelease.AssetName);
       except
@@ -334,10 +519,11 @@ begin
           AError := E.Message;
       end;
     finally
+      Guard.Free;
       Http.Free;
     end;
   end;
-  Result := AHash <> '';
+  Result := IsValidSha256(AHash);
   if not Result and (AError = '') then
     AError := 'no checksum published for the release package';
 end;
@@ -346,28 +532,49 @@ function DownloadAsset(const ARelease: TUpdateRelease;
   const AExpectedSha256, ADestFile: string; out AError: string): Boolean;
 var
   Http: THTTPClient;
+  Guard: TDownloadGuard;
   Resp: IHTTPResponse;
   Stream: TFileStream;
   Actual: string;
 begin
   AError := '';
+  if not IsAllowedUpdateUrl(ARelease.AssetUrl) then
+  begin
+    AError := 'untrusted asset URL';
+    Exit(False);
+  end;
+  if (ARelease.AssetSize > cMaxPackageBytes) then
+  begin
+    AError := 'package exceeds size limit';
+    Exit(False);
+  end;
   ForceDirectories(ExtractFileDir(ADestFile));
   Http := NewHttpClient(120000);
+  Guard := TDownloadGuard.Create(cMaxPackageBytes);
   try
+    Http.OnReceiveData := Guard.ReceiveData;
     Stream := TFileStream.Create(ADestFile, fmCreate);
     try
       try
-        Resp := Http.Get(ARelease.AssetUrl, Stream);
-        if Resp.StatusCode <> 200 then
-          AError := Format('HTTP %d', [Resp.StatusCode]);
+        if SafeHttpGet(Http, ARelease.AssetUrl, Stream, nil, Resp, AError) then
+        begin
+          if Guard.Exceeded then
+            AError := 'package exceeds size limit'
+          else if Resp.StatusCode <> 200 then
+            AError := Format('HTTP %d', [Resp.StatusCode]);
+        end;
       except
         on E: Exception do
-          AError := E.Message;
+          if Guard.Exceeded then
+            AError := 'package exceeds size limit'
+          else if not Cancelled then
+            AError := E.Message;
       end;
     finally
       Stream.Free;
     end;
   finally
+    Guard.Free;
     Http.Free;
   end;
   if (AError = '') and not Cancelled then
@@ -387,7 +594,8 @@ function ExtractUpdate(const AZipFile, AStagingDir: string; out AError: string):
 var
   Zip: TZipFile;
   I: Integer;
-  Name, Full, Root: string;
+  TotalUncompressed: Int64;
+  EntryName, Name, Full, Root: string;
 begin
   Result := False;
   AError := '';
@@ -399,14 +607,36 @@ begin
     Zip := TZipFile.Create;
     try
       Zip.Open(AZipFile, zmRead);
+      if Zip.FileCount > cMaxPackageFiles then
+      begin
+        AError := 'package has too many entries';
+        Exit;
+      end;
+      TotalUncompressed := 0;
       for I := 0 to Zip.FileCount - 1 do
       begin
-        Name := StringReplace(Zip.FileNames[I], '/', PathDelim, [rfReplaceAll]);
+        EntryName := Zip.FileNames[I];
+        Name := StringReplace(EntryName, '/', PathDelim, [rfReplaceAll]);
         Full := TPath.GetFullPath(TPath.Combine(Root, Name));
         if not Full.StartsWith(Root, True) then
         begin
-          AError := 'unsafe path in package: ' + Zip.FileNames[I];
+          AError := 'unsafe path in package: ' + EntryName;
           Exit;
+        end;
+        // Skip directory entries when checking file allowlist.
+        if (Name <> '') and (Name[Length(Name)] <> PathDelim) then
+        begin
+          if not IsAllowedPackageEntry(Name) then
+          begin
+            AError := 'unexpected file in package: ' + EntryName;
+            Exit;
+          end;
+          Inc(TotalUncompressed, Zip.FileInfos[I].UncompressedSize);
+          if TotalUncompressed > cMaxExtractedBytes then
+          begin
+            AError := 'package exceeds uncompressed size limit';
+            Exit;
+          end;
         end;
       end;
       Zip.ExtractAll(AStagingDir);
@@ -476,6 +706,11 @@ begin
         Exit;
       end;
       Rel := Copy(TPath.GetFullPath(Src), Length(Root) + 1, MaxInt);
+      if not IsAllowedPackageEntry(Rel) then
+      begin
+        AError := 'unexpected staged file: ' + Rel;
+        Exit;
+      end;
       Item.Target := TPath.Combine(AAppDir, Rel);
       Item.Backup := '';
       ForceDirectories(ExtractFileDir(Item.Target));
@@ -554,15 +789,18 @@ end;
 
 function InstallRelease(const ARelease: TUpdateRelease; out AError: string): Boolean;
 var
-  ZipFile, ExpectedSha256: string;
+  DownloadDir, ZipFile, ExpectedSha256: string;
+  Guid: TGUID;
 begin
   Result := False;
   AError := '';
   // An update without a published checksum is never installed.
   if not FetchChecksum(ARelease, ExpectedSha256, AError) then
     Exit;
-  ZipFile := TPath.Combine(TPath.GetTempPath,
-    'Ghbdtn-' + IntToStr(GetCurrentProcessId) + '.zip');
+  CreateGUID(Guid);
+  DownloadDir := TPath.Combine(AppDir, '.update-dl-' +
+    GUIDToString(Guid).Trim(['{', '}']));
+  ZipFile := TPath.Combine(DownloadDir, 'package.zip');
   try
     if not DownloadAsset(ARelease, ExpectedSha256, ZipFile, AError) then
       Exit;
@@ -574,13 +812,18 @@ begin
       Exit;
     if not ApplyStagedUpdate(StagingDir, AppDir, AError) then
       Exit;
-    if Cancelled then
-      Exit;
+    // Files are already replaced on disk; always restart even if cancellation
+    // arrived in the final millisecond.
     Result := RestartApplication(ParamStr(0), AError);
     if not Result then
       AError := 'Файлы обновлены, но перезапуск не удался: ' + AError;
   finally
-    System.SysUtils.DeleteFile(ZipFile);
+    if TDirectory.Exists(DownloadDir) then
+      try
+        TDirectory.Delete(DownloadDir, True);
+      except
+        // best effort cleanup
+      end;
   end;
 end;
 
@@ -588,11 +831,12 @@ procedure CleanupOldFiles(const AAppDir: string);
 var
   F, Suffix: string;
   P, N: Integer;
+  Dir: string;
 begin
   if not TDirectory.Exists(AAppDir) then
     Exit;
   try
-    for F in TDirectory.GetFiles(AAppDir, '*.old*', TSearchOption.soTopDirectoryOnly) do
+    for F in TDirectory.GetFiles(AAppDir, '*.old*', TSearchOption.soAllDirectories) do
     begin
       P := F.LastIndexOf('.old');
       if P <= 0 then
@@ -605,6 +849,9 @@ begin
     end;
     if TDirectory.Exists(TPath.Combine(AAppDir, cStagingDirName)) then
       TDirectory.Delete(TPath.Combine(AAppDir, cStagingDirName), True);
+    for Dir in TDirectory.GetDirectories(AAppDir, '.update-dl-*',
+      TSearchOption.soTopDirectoryOnly) do
+      TDirectory.Delete(Dir, True);
   except
     // best effort: a locked backup can be removed on the next start
   end;
@@ -683,6 +930,51 @@ begin
     end);
 end;
 
+{ Prompts on the main thread without blocking on TThread.Synchronize so
+  CancelUpdateCheck can wake the worker immediately during shutdown. }
+function AskUpdateConfirmation(const AText: string): Boolean;
+var
+  Done: TEvent;
+  Accepted: Integer;
+begin
+  Result := False;
+  if Cancelled or (GPromptLock = nil) then
+    Exit;
+  Accepted := 0;
+  Done := TEvent.Create(nil, True, False, '');
+  GPromptLock.Acquire;
+  try
+    GPromptEvent := Done;
+  finally
+    GPromptLock.Release;
+  end;
+  try
+    TThread.Queue(nil,
+      procedure
+      begin
+        try
+          if not Cancelled then
+            if Application.MessageBox(PChar(AText), 'Ghbdtn',
+              MB_YESNO or MB_ICONQUESTION or MB_SETFOREGROUND) = IDYES then
+              TInterlocked.Exchange(Accepted, 1);
+        finally
+          Done.SetEvent;
+        end;
+      end);
+    Done.WaitFor(INFINITE);
+    Result := (not Cancelled) and (TInterlocked.CompareExchange(Accepted, 0, 0) <> 0);
+  finally
+    GPromptLock.Acquire;
+    try
+      if GPromptEvent = Done then
+        GPromptEvent := nil;
+    finally
+      GPromptLock.Release;
+    end;
+    Done.Free;
+  end;
+end;
+
 procedure RunUpdateCheck(AInteractive: Boolean);
 var
   Interactive: Boolean;
@@ -707,67 +999,61 @@ begin
     var
       Release: TUpdateRelease;
       Error: string;
-      Accept: Integer;
       Current, Text: string;
     begin
       try
-      try
-        if Cancelled then
-          Exit;
-        if not FetchLatestRelease(Release, Error) then
-        begin
-          if Interactive then
-            ShowUpdateMessage('Не удалось проверить обновления.' + sLineBreak +
-              Error, MB_ICONERROR)
-          else
-            LogDiagnostic(dlError, deUpdateCheckFailed, 0, SingleLine(Error));
-          Exit;
-        end;
-        if not IsNewerVersion(Release.Version, AppVersionString) then
-        begin
-          if Interactive then
-            ShowUpdateMessage('Установлена последняя версия (' +
-              AppVersionString + ').', MB_ICONINFORMATION)
-          else
-            LogDiagnostic(dlError, deUpdateCurrent, 0, AppVersionString);
-          Exit;
-        end;
-        if Cancelled then
-          Exit;
-        Accept := 0;
-        Current := AppVersionString;
-        Text := Format('Доступна версия %s (сейчас %s).' + sLineBreak +
-          'Обновить и перезапустить?', [Release.Version, Current]);
-        TThread.Synchronize(nil,
-          procedure
+        try
+          if Cancelled then
+            Exit;
+          if not FetchLatestRelease(Release, Error) then
           begin
-            if Cancelled then
-              Exit;
-            if Application.MessageBox(PChar(Text), 'Ghbdtn',
-              MB_YESNO or MB_ICONQUESTION or MB_SETFOREGROUND) = IDYES then
-              Accept := 1;
-          end);
-        if (Accept = 0) or Cancelled then
-          Exit;
-        if not InstallRelease(Release, Error) then
-        begin
-          if not Cancelled then
-            ShowUpdateMessage('Не удалось обновить.' + sLineBreak + Error,
-              MB_ICONERROR);
-          Exit;
-        end;
-        TThread.Queue(nil,
-          procedure
+            if Interactive then
+              ShowUpdateMessage('Не удалось проверить обновления.' + sLineBreak +
+                Error, MB_ICONERROR)
+            else
+              LogDiagnostic(dlError, deUpdateCheckFailed, 0, SingleLine(Error));
+            Exit;
+          end;
+          if not IsNewerVersion(Release.Version, AppVersionString) then
+          begin
+            if Interactive then
+              ShowUpdateMessage('Установлена последняя версия (' +
+                AppVersionString + ').', MB_ICONINFORMATION)
+            else
+              LogDiagnostic(dlInfo, deUpdateCurrent, 0, AppVersionString);
+            Exit;
+          end;
+          if Cancelled then
+            Exit;
+          Current := AppVersionString;
+          Text := Format('Доступна версия %s (сейчас %s).' + sLineBreak +
+            'Обновить и перезапустить?', [Release.Version, Current]);
+          if not AskUpdateConfirmation(Text) or Cancelled then
+            Exit;
+          if not InstallRelease(Release, Error) then
           begin
             if not Cancelled then
+              ShowUpdateMessage('Не удалось обновить.' + sLineBreak + Error,
+                MB_ICONERROR);
+            Exit;
+          end;
+          TThread.Queue(nil,
+            procedure
+            begin
               Application.Terminate;
-          end);
-      except
-        // The check must not take the process down.
-        on E: Exception do
-          if not Interactive then
-            LogDiagnostic(dlError, deUpdateCheckFailed, 0, SingleLine(E.Message));
-      end;
+            end);
+        except
+          // The check must not take the process down.
+          on E: Exception do
+          begin
+            if Interactive then
+              ShowUpdateMessage('Не удалось проверить обновления.' + sLineBreak +
+                E.Message, MB_ICONERROR)
+            else
+              LogDiagnostic(dlError, deUpdateCheckFailed, 0,
+                SingleLine(E.Message));
+          end;
+        end;
       finally
         TInterlocked.Exchange(GCheckStarted, 0);
       end;
@@ -790,5 +1076,13 @@ procedure CheckForUpdatesNow;
 begin
   RunUpdateCheck(True);
 end;
+
+initialization
+  GPromptLock := TCriticalSection.Create;
+  GPromptEvent := nil;
+
+finalization
+  CancelUpdateCheck;
+  FreeAndNil(GPromptLock);
 
 end.

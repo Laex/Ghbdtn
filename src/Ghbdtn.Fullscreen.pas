@@ -15,11 +15,21 @@ const
   keyboard: its keys must not be rewritten or swallowed. }
 function IsFullscreenNotificationState(AState: Integer): Boolean;
 function IsForegroundFullscreen: Boolean;
+{ Refreshes the cached fullscreen flag when older than AMaxAgeMs (default 500).
+  Call from periodic timers so the keyboard hook never runs an RPC to the shell. }
+function RefreshFullscreenCache(AMaxAgeMs: Cardinal = 500): Boolean;
+{ Returns the latest cached fullscreen state without calling shell RPCs. }
+function IsForegroundFullscreenCached: Boolean;
+procedure ResetFullscreenCache;
 
 implementation
 
 uses
   Winapi.Windows, Winapi.MultiMon;
+
+var
+  CachedFullscreen: Boolean;
+  CachedFullscreenTick: UInt64;
 
 function SHQueryUserNotificationState(out AState: Integer): HRESULT; stdcall;
   external 'shell32.dll' name 'SHQueryUserNotificationState';
@@ -58,6 +68,30 @@ begin
   State := QUNS_ACCEPTS_NOTIFICATIONS;
   Result := Succeeded(SHQueryUserNotificationState(State)) and
     IsFullscreenNotificationState(State) and ForegroundCoversMonitor;
+end;
+
+function RefreshFullscreenCache(AMaxAgeMs: Cardinal): Boolean;
+var
+  Tick: UInt64;
+begin
+  Tick := GetTickCount64;
+  if (CachedFullscreenTick = 0) or (Tick - CachedFullscreenTick >= AMaxAgeMs) then
+  begin
+    CachedFullscreen := IsForegroundFullscreen;
+    CachedFullscreenTick := Tick;
+  end;
+  Result := CachedFullscreen;
+end;
+
+function IsForegroundFullscreenCached: Boolean;
+begin
+  Result := CachedFullscreen;
+end;
+
+procedure ResetFullscreenCache;
+begin
+  CachedFullscreen := False;
+  CachedFullscreenTick := 0;
 end;
 
 end.

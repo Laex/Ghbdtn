@@ -58,6 +58,7 @@ implementation
 
 uses
   System.SysUtils,
+  System.Character,
   Ghbdtn.LetterModel,
   Ghbdtn.WordFreq;
 
@@ -73,6 +74,12 @@ const
   // more often the letter "б" or "ю", and a common ending such as "-ию" or
   // "-ую" must not lose to a shorter stem followed by a mark.
   RussianCommaPunctuationCost = 40;
+  // Extra cost when a Russian word ends in an unexpected capital letter after
+  // lowercase letters ("словоЖ" typed from "слово:").
+  TrailingCapitalPenalty = 24;
+  // Maximum punctuation keys trimmed per edge so pathological inputs like
+  // ".....a....." cannot trigger cubic work.
+  MaxEdgeTrim = 4;
 
 function ReadWord(const AWord: string; ALang: TLangKind): TReading;
 var
@@ -92,9 +99,11 @@ begin
   Result.PlainCost := Result.Cost;
 end;
 
-function PunctuationCost(AChar: Char): Integer;
+function PunctuationCost(AChar: Char; ALeading: Boolean): Integer;
 begin
-  if (AChar = ',') or (AChar = '.') then
+  // A comma or period at the start of a word is far more likely Russian
+  // "б"/"ю" than punctuation.
+  if (not ALeading) and ((AChar = ',') or (AChar = '.')) then
     Result := CommaPunctuationCost
   else
     Result := KeyPunctuationCost;
@@ -131,43 +140,40 @@ end;
 function ReadAsRussianKeepingEdges(const ATypedLower: string;
   out AStart, AStop: Integer): TReading;
 var
-  First, Last, Start, Stop, I, Trimmed: Integer;
+  Len, First, Last, Start, Stop, LeadCost, TrailCost: Integer;
   Candidate: TReading;
-  Fits: Boolean;
 begin
+  Len := Length(ATypedLower);
   AStart := 1;
-  AStop := Length(ATypedLower);
-  Result := ReadAsRussian(ConvertStringSwap(ATypedLower).ToLower);
+  AStop := Len;
+  Result := ReadAsRussian(ConvertString(ATypedLower, lkEN).ToLower);
   First := 1;
-  Last := Length(ATypedLower);
-  while (First <= Last) and IsRussianLetterKey(ATypedLower[First]) do
+  while (First <= Len) and (First <= MaxEdgeTrim) and
+        IsRussianLetterKey(ATypedLower[First]) and
+        OpensWord(ATypedLower[First]) do
     Inc(First);
-  while (Last >= First) and IsRussianLetterKey(ATypedLower[Last]) do
+  Last := Len;
+  while (Last >= First) and (Len - Last < MaxEdgeTrim) and
+        IsRussianLetterKey(ATypedLower[Last]) and
+        ClosesWord(ATypedLower[Last]) do
     Dec(Last);
   if First > Last then
     Exit;
+  LeadCost := 0;
   for Start := 1 to First do
-    for Stop := Last to Length(ATypedLower) do
+  begin
+    if Start > 1 then
+      Inc(LeadCost, RussianPunctuationCost(ATypedLower[Start - 1]));
+    TrailCost := 0;
+    for Stop := Len downto Last do
     begin
-      if (Start = 1) and (Stop = Length(ATypedLower)) then
+      if Stop < Len then
+        Inc(TrailCost, RussianPunctuationCost(ATypedLower[Stop + 1]));
+      if (Start = 1) and (Stop = Len) then
         Continue;
-      Fits := True;
-      Trimmed := 0;
-      for I := 1 to Start - 1 do
-      begin
-        Fits := Fits and OpensWord(ATypedLower[I]);
-        Inc(Trimmed, RussianPunctuationCost(ATypedLower[I]));
-      end;
-      for I := Stop + 1 to Length(ATypedLower) do
-      begin
-        Fits := Fits and ClosesWord(ATypedLower[I]);
-        Inc(Trimmed, RussianPunctuationCost(ATypedLower[I]));
-      end;
-      if not Fits then
-        Continue;
-      Candidate := ReadAsRussian(ConvertStringSwap(
-        Copy(ATypedLower, Start, Stop - Start + 1)).ToLower);
-      Inc(Candidate.Cost, Trimmed);
+      Candidate := ReadAsRussian(ConvertString(
+        Copy(ATypedLower, Start, Stop - Start + 1), lkEN).ToLower);
+      Inc(Candidate.Cost, LeadCost + TrailCost);
       if Candidate.Cost < Result.Cost then
       begin
         Result := Candidate;
@@ -175,6 +181,7 @@ begin
         AStop := Stop;
       end;
     end;
+  end;
 end;
 
 function TryRussianTrailingPunctuation(const AWord: string;
@@ -182,14 +189,16 @@ function TryRussianTrailingPunctuation(const AWord: string;
 var
   Stem: string;
   Whole: TReading;
-  I: Integer;
+  I, WholeCost: Integer;
+  LastChar, PrevChar: Char;
 begin
   Result := False;
   APunct := #0;
   // A one- or two-letter stem is too short to tell "нож" from "но;".
   if Length(AWord) < 4 then
     Exit;
-  case AWord[Length(AWord)] of
+  LastChar := AWord[Length(AWord)];
+  case LastChar of
     'б': APunct := ',';
     'Б': APunct := '<';
     'ю': APunct := '.';
@@ -207,26 +216,29 @@ begin
     Exit;
   end;
   for I := 1 to Length(AWord) do
-    if not (((AWord[I] >= 'А') and (AWord[I] <= 'я')) or (AWord[I] = 'Ё') or
-            (AWord[I] = 'ё')) then
+    if not IsCyrillicLetter(AWord[I]) then
       Exit;
   Whole := ReadAsRussian(AWord.ToLower);
   if Whole.Listed then
     Exit;
+  WholeCost := Whole.Cost;
+  PrevChar := AWord[Length(AWord) - 1];
+  if LastChar.IsUpper and PrevChar.IsLower then
+    Inc(WholeCost, TrailingCapitalPenalty);
   Stem := Copy(AWord, 1, Length(AWord) - 1);
   Result := ReadAsRussian(Stem.ToLower).Cost + RussianPunctuationCost(APunct) <
-    Whole.Cost;
+    WholeCost;
 end;
 
 function ReadAsEnglish(const ALower: string): TReading;
 var
-  First, Last, Start, Stop, I: Integer;
+  Len, First, Last, Start, Stop, LeadCost, TrailCost: Integer;
   Candidate: TReading;
-  Trimmed: Integer;
 begin
   Result := Default(TReading);
+  Len := Length(ALower);
   First := 1;
-  Last := Length(ALower);
+  Last := Len;
   while (First <= Last) and IsRussianLetterKey(ALower[First]) do
     Inc(First);
   while (Last >= First) and IsRussianLetterKey(ALower[Last]) do
@@ -234,23 +246,31 @@ begin
   if First > Last then
     Exit;
   // No edge keys: the whole text is the only candidate.
-  if (First = 1) and (Last = Length(ALower)) then
+  if (First = 1) and (Last = Len) then
     Exit(ReadWord(ALower, lkEN));
-  // Start and Stop run over the edge keys: the text between them is read,
-  // the keys outside are punctuation.
+  // Bound the edge search to avoid cubic blowup on long punctuation runs.
+  if First > MaxEdgeTrim + 1 then
+    First := MaxEdgeTrim + 1;
+  if Len - Last > MaxEdgeTrim then
+    Last := Len - MaxEdgeTrim;
+  LeadCost := 0;
   for Start := 1 to First do
-    for Stop := Last to Length(ALower) do
+  begin
+    if Start > 1 then
+      Inc(LeadCost, PunctuationCost(ALower[Start - 1], True));
+    TrailCost := 0;
+    for Stop := Len downto Last do
     begin
+      if Stop < Len then
+        Inc(TrailCost, PunctuationCost(ALower[Stop + 1], False));
+      if Stop < Start then
+        Break;
       Candidate := ReadWord(Copy(ALower, Start, Stop - Start + 1), lkEN);
-      Trimmed := 0;
-      for I := 1 to Start - 1 do
-        Inc(Trimmed, PunctuationCost(ALower[I]));
-      for I := Stop + 1 to Length(ALower) do
-        Inc(Trimmed, PunctuationCost(ALower[I]));
-      Inc(Candidate.Cost, Trimmed);
+      Inc(Candidate.Cost, LeadCost + TrailCost);
       if (not Result.Valid) or (Candidate.Cost < Result.Cost) then
         Result := Candidate;
     end;
+  end;
 end;
 
 end.

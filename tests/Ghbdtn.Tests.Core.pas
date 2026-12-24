@@ -168,6 +168,8 @@ type
     [Test]
     procedure PreferredWordOverridesTheScore;
     [Test]
+    procedure LearnedPreferenceKeepsListedWordWithoutOtherVowels;
+    [Test]
     procedure RejectedWordStaysOnTheCurrentLayout;
     [Test]
     procedure PreferredWordDoesNotBypassProtection;
@@ -1389,6 +1391,29 @@ begin
   Assert.AreEqual(ConvertStringSwap('hello'), Analysis.ConvertedText);
 end;
 
+procedure TAnalyzerTests.LearnedPreferenceKeepsListedWordWithoutOtherVowels;
+var
+  Preferred: TPreferSwitchCallback;
+  Analysis: TAnalysisResult;
+begin
+  Preferred :=
+    function(const AWord: string): Boolean
+    begin
+      Result := True;
+    end;
+  // "использовать" is a listed word; "bcgjkmpjdfnm" has no vowel.
+  Analysis := AnalyzeWord('использовать', lkRU, hmBalanced, nil, Preferred);
+  Assert.IsFalse(Analysis.NeedsSwitch);
+  // A listed word whose other layout has vowels still follows the preference.
+  Analysis := AnalyzeWord('машина', lkRU, hmBalanced, nil, Preferred);
+  Assert.IsTrue(Analysis.NeedsSwitch);
+  Assert.AreEqual('vfibyf', Analysis.ConvertedText);
+  // Keys of a vowelless technical term are not a listed word.
+  Analysis := AnalyzeWord('реьд', lkRU, hmBalanced, nil, Preferred);
+  Assert.IsTrue(Analysis.NeedsSwitch);
+  Assert.AreEqual('html', Analysis.ConvertedText);
+end;
+
 procedure TAnalyzerTests.RejectedWordStaysOnTheCurrentLayout;
 var
   Analysis: TAnalysisResult;
@@ -2514,16 +2539,10 @@ var
   Source: TSettings;
   Loaded: TSettings;
   ConfigPath: string;
-  PreviousContent: TBytes;
-  HadConfig: Boolean;
 begin
-  ConfigPath := TPath.Combine(ExtractFilePath(ParamStr(0)), 'config.json');
-  HadConfig := TFile.Exists(ConfigPath);
-  if HadConfig then
-    PreviousContent := TFile.ReadAllBytes(ConfigPath);
-
-  Source := TSettings.Create;
-  Loaded := TSettings.Create;
+  ConfigPath := UniqueTestPath('settings-all');
+  Source := TSettings.Create(ConfigPath);
+  Loaded := TSettings.Create(ConfigPath);
   try
     Source.SoundOnRussianInput := False;
     Source.SoundOnSwitch := False;
@@ -2584,10 +2603,8 @@ begin
   finally
     Loaded.Free;
     Source.Free;
-    if HadConfig then
-      TFile.WriteAllBytes(ConfigPath, PreviousContent)
-    else
-      TFile.Delete(ConfigPath);
+    DeleteIfExists(ConfigPath);
+    DeleteIfExists(ConfigPath + '.bak');
   end;
 end;
 
@@ -2596,16 +2613,10 @@ var
   Source: TSettings;
   Loaded: TSettings;
   ConfigPath: string;
-  PreviousContent: TBytes;
-  HadConfig: Boolean;
 begin
-  ConfigPath := TPath.Combine(ExtractFilePath(ParamStr(0)), 'config.json');
-  HadConfig := TFile.Exists(ConfigPath);
-  if HadConfig then
-    PreviousContent := TFile.ReadAllBytes(ConfigPath);
-
-  Source := TSettings.Create;
-  Loaded := TSettings.Create;
+  ConfigPath := UniqueTestPath('settings-caps');
+  Source := TSettings.Create(ConfigPath);
+  Loaded := TSettings.Create(ConfigPath);
   try
     Assert.IsTrue(Source.FixInitialCaps);
     Assert.IsFalse(Source.IsCaseFixKept('Только'));
@@ -2642,10 +2653,8 @@ begin
   finally
     Loaded.Free;
     Source.Free;
-    if HadConfig then
-      TFile.WriteAllBytes(ConfigPath, PreviousContent)
-    else
-      TFile.Delete(ConfigPath);
+    DeleteIfExists(ConfigPath);
+    DeleteIfExists(ConfigPath + '.bak');
   end;
 end;
 
@@ -3687,8 +3696,13 @@ begin
   Path := UniqueTestPath('diagnostics');
   DeleteIfExists(Path);
   ConfigureDiagnostics(Path, dlOff);
-  LogDiagnostic(dlError, deWorkerFailure, 123);
-  Assert.IsFalse(TFile.Exists(Path));
+  try
+    LogDiagnostic(dlError, deWorkerFailure, 123);
+    Assert.IsFalse(TFile.Exists(Path));
+  finally
+    ConfigureDiagnostics('', dlOff);
+    DeleteIfExists(Path);
+  end;
 end;
 
 procedure TDiagnosticsTests.ReleaseClampsEffectiveLevel;
@@ -3697,15 +3711,18 @@ var
 begin
   Path := UniqueTestPath('diagnostics-level');
   ConfigureDiagnostics(Path, dlVerbose);
+  try
 {$IFDEF RELEASE}
-  Assert.AreEqual(Integer(dlError), Integer(EffectiveDiagnosticsLevel));
+    Assert.AreEqual(Integer(dlError), Integer(EffectiveDiagnosticsLevel));
 {$ELSE}
-  Assert.AreEqual(Integer(dlVerbose), Integer(EffectiveDiagnosticsLevel));
+    Assert.AreEqual(Integer(dlVerbose), Integer(EffectiveDiagnosticsLevel));
 {$ENDIF}
-  LogDiagnostic(dlError, deWorkerFailure, 7);
-  Assert.IsTrue(TFile.Exists(Path));
-  DeleteIfExists(Path);
-  ConfigureDiagnostics('', dlOff);
+    LogDiagnostic(dlError, deWorkerFailure, 7);
+    Assert.IsTrue(TFile.Exists(Path));
+  finally
+    ConfigureDiagnostics('', dlOff);
+    DeleteIfExists(Path);
+  end;
 end;
 
 procedure TDiagnosticsTests.VerboseLogsHeuristicDecision;

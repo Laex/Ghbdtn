@@ -193,6 +193,13 @@ begin
     FSignal.SetEvent;
 end;
 
+function IsModifierVirtualKey(AVirtualKey: Word): Boolean; inline;
+begin
+  Result := AVirtualKey in [VK_SHIFT, VK_LSHIFT, VK_RSHIFT,
+    VK_CONTROL, VK_LCONTROL, VK_RCONTROL,
+    VK_MENU, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN];
+end;
+
 function TInputQueue.RouteInput(var ASwallowedKey: Word;
   const AInput: TQueuedInput): TInputRoute;
 begin
@@ -204,6 +211,12 @@ begin
       ASwallowedKey := 0;
     Exit(irSwallow);
   end;
+  // Never delay modifier key-up events in the replay queue: holding a released
+  // Shift or Ctrl down while SendInput runs turns trailing Enter/Tab into
+  // Shift+Enter or Ctrl shortcuts.
+  if ((AInput.Flags and KEYEVENTF_KEYUP) <> 0) and
+     IsModifierVirtualKey(AInput.VirtualKey) then
+    Exit(irProcess);
   if TryCaptureReplay(AInput) then
     Exit(irQueued);
   Result := irProcess;

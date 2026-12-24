@@ -5,12 +5,22 @@ interface
 uses
   Winapi.Windows,
   System.Classes,
+  Winapi.UIAutomation,
   Ghbdtn.InputQueue;
 
 type
+  TRememberCaseCallback = reference to procedure(const AText: string);
+  TRememberSelectionCallback = reference to procedure(
+    const AOriginal, AConverted: string);
+
   TInputWorker = class(TThread)
   private
     FQueue: TInputQueue;
+    FUiaClient: IUIAutomation;
+    FOnRememberCase: TRememberCaseCallback;
+    FOnRememberSelection: TRememberSelectionCallback;
+    function EnsureUiaClient: IUIAutomation;
+    function TryUiaCaretRead(out ARead: Pointer): Boolean;
     procedure ExecuteWork(const AItem: TInputWorkItem);
     procedure RunWork(const AItem: TInputWorkItem);
     procedure ExecuteWordReplacement(const AItem: TInputWorkItem);
@@ -19,7 +29,9 @@ type
   protected
     procedure Execute; override;
   public
-    constructor Create(AQueue: TInputQueue);
+    constructor Create(AQueue: TInputQueue;
+      const AOnRememberCase: TRememberCaseCallback = nil;
+      const AOnRememberSelection: TRememberSelectionCallback = nil);
   end;
 
 implementation
@@ -28,15 +40,12 @@ uses
   Winapi.Messages,
   Winapi.ActiveX,
   System.SysUtils,
-  Winapi.UIAutomation,
   Ghbdtn.Analyzer,
   Ghbdtn.CaretHint,
   Ghbdtn.Clipboard,
   Ghbdtn.Fixer,
   Ghbdtn.Layout,
   Ghbdtn.Learning,
-  Ghbdtn.Password,
-  Ghbdtn.Hook,
   Ghbdtn.Sound,
   Ghbdtn.Translit,
   Ghbdtn.Diagnostics,
@@ -44,21 +53,101 @@ uses
 
 const
   CopyPollMs = 8;
-  CopyWaitMs = 45;
+  CopyWaitMs = 110;
   PasteSettleDelayMs = 80;
   PasteProbeTimeoutMs = 250;
   PasteHungDelayMs = 400;
   ActivateWaitMs = 500;
   ActivateSettleMs = 40;
-  SelectionCopyAttempts = 3;
+  SelectionCopyAttempts = 2;
   LayoutSwitchWaitMs = 250;
   MaxSelectionChars = 4096;
+  MaxCaretWordChars = 128;
+  ProcessQueryLimitedInfo = $1000;
 
-constructor TInputWorker.Create(AQueue: TInputQueue);
+function QueryFullProcessImageNameW(AProcess: THandle; AFlags: DWORD;
+  AExeName: PWideChar; var ASize: DWORD): BOOL; stdcall;
+  external kernel32 name 'QueryFullProcessImageNameW';
+
+function WindowProcessExeName(AWindow: HWND): string;
+var
+  Pid, Size: DWORD;
+  Handle: THandle;
+  Buf: array[0..MAX_PATH] of Char;
+begin
+  Result := '';
+  if AWindow = 0 then
+    Exit;
+  Pid := 0;
+  GetWindowThreadProcessId(AWindow, Pid);
+  if Pid = 0 then
+    Exit;
+  Handle := OpenProcess(ProcessQueryLimitedInfo, False, Pid);
+  if Handle = 0 then
+    Exit;
+  try
+    Size := Length(Buf);
+    if QueryFullProcessImageNameW(Handle, 0, Buf, Size) then
+      Result := LowerCase(ExtractFileName(string(Buf)));
+  finally
+    CloseHandle(Handle);
+  end;
+end;
+
+type
+  { Standard IUIAutomationTextRange with an explicit BSTR out parameter for
+    GetText (Winapi.UIAutomation declares PChar). }
+  IUIAutomationTextRangeText = interface(IUnknown)
+    ['{A543CC6A-F4AE-494B-8239-C814481187A8}']
+    function Clone(out clonedRange: IUIAutomationTextRange): HRESULT; stdcall;
+    function Compare(const range: IUIAutomationTextRange;
+      out areSame: Integer): HRESULT; stdcall;
+    function CompareEndpoints(srcEndPoint: TextPatternRangeEndpoint;
+      const range: IUIAutomationTextRange;
+      targetEndPoint: TextPatternRangeEndpoint;
+      out compValue: Integer): HRESULT; stdcall;
+    function ExpandToEnclosingUnit(textUnit: TextUnit): HRESULT; stdcall;
+    function FindAttribute(attr: Integer; val: OleVariant;
+      backward: Integer; out found: IUIAutomationTextRange): HRESULT; stdcall;
+    function FindText(const text: WideString; backward: Integer;
+      ignoreCase: Integer; out found: IUIAutomationTextRange): HRESULT; stdcall;
+    function GetAttributeValue(attr: Integer;
+      out value: OleVariant): HRESULT; stdcall;
+    function GetBoundingRectangles(out boundingRects: PSafeArray): HRESULT; stdcall;
+    function GetEnclosingElement(out enclosingElement: IUIAutomationElement): HRESULT; stdcall;
+    function GetText(maxLength: Integer; out text: WideString): HRESULT; stdcall;
+  end;
+
+  TCaretSource = (csNone, csSelected, csUiaWord, csEditWord);
+
+  PCaretRead = ^TCaretRead;
+  TCaretRead = record
+    Source: TCaretSource;
+    Text: string;
+    Range: IUIAutomationTextRange;
+    EditWindow: HWND;
+    EditStart: Integer;
+    EditEnd: Integer;
+  end;
+
+constructor TInputWorker.Create(AQueue: TInputQueue;
+  const AOnRememberCase: TRememberCaseCallback;
+  const AOnRememberSelection: TRememberSelectionCallback);
 begin
   inherited Create(True);
   FreeOnTerminate := False;
   FQueue := AQueue;
+  FOnRememberCase := AOnRememberCase;
+  FOnRememberSelection := AOnRememberSelection;
+end;
+
+function TInputWorker.EnsureUiaClient: IUIAutomation;
+begin
+  if FUiaClient = nil then
+    if Failed(CoCreateInstance(CLSID_CUIAutomation, nil, CLSCTX_INPROC_SERVER,
+      IUIAutomation, FUiaClient)) then
+      FUiaClient := nil;
+  Result := FUiaClient;
 end;
 
 function IsItemCurrent(const AItem: TInputWorkItem): Boolean;
@@ -77,7 +166,7 @@ procedure SwitchTargetLayout(ALang: TLangKind; APlaySound: Boolean);
 begin
   if not SwitchForegroundLayoutConfirmed(ALang, LayoutSwitchWaitMs) then
     LogDiagnostic(dlError, deLayoutSwitchFailed, 0, 'process=' +
-      LowerCase(ExtractFileName(ProcessImagePathOfWindow(GetForegroundWindow))));
+      WindowProcessExeName(GetForegroundWindow));
   if APlaySound then
     PlaySwitchBeep(ALang);
 end;
@@ -87,20 +176,19 @@ begin
   if not IsItemCurrent(AItem) then
     Exit;
   if not SendMarkedWordReplacement(AItem.OldWordLength, AItem.NewText,
-    AItem.TrailingKey) then
+    AItem.TrailingKey, AItem.TargetWindow) then
     Exit;
   if not IsTargetWindowValid(AItem.TargetWindow) then
     Exit;
   if AItem.CaseCycle then
   begin
-    if HookManager <> nil then
+    if AItem.Translit = tdNone then
     begin
-      if AItem.Translit = tdNone then
-        HookManager.RememberCaseText(AItem.NewText)
-      else
-        HookManager.RememberSelectionConversion(AItem.ExpectedText,
-          AItem.NewText);
-    end;
+      if Assigned(FOnRememberCase) then
+        FOnRememberCase(AItem.NewText);
+    end
+    else if Assigned(FOnRememberSelection) then
+      FOnRememberSelection(AItem.ExpectedText, AItem.NewText);
     Exit;
   end;
   if AItem.ToggleCapsLock and ((GetKeyState(VK_CAPITAL) and 1) <> 0) then
@@ -133,81 +221,70 @@ begin
     Result := lkEN;
 end;
 
-function WaitForClipboardText(out AText: string; out ATruncated: Boolean): Boolean;
+function WaitForClipboardText(ABeforeSeq: DWORD; out AText: string;
+  out ATruncated: Boolean): Boolean;
 var
   Deadline: UInt64;
 begin
   Deadline := GetTickCount64 + CopyWaitMs;
   repeat
-    if TryPeekClipboardText(AText, MaxSelectionChars, ATruncated) then
+    if (ClipboardSequence <> ABeforeSeq) and
+       TryPeekClipboardText(AText, MaxSelectionChars, ATruncated) then
       Exit(True);
     Sleep(CopyPollMs);
   until GetTickCount64 >= Deadline;
-  Result := False;
+  Result := TryPeekClipboardText(AText, MaxSelectionChars, ATruncated);
 end;
 
-type
-  TCaretSource = (csNone, csSelected, csUiaWord, csEditWord);
-
-  TCaretRead = record
-    Source: TCaretSource;
-    Text: string;
-    Range: IUIAutomationTextRange;
-    EditWindow: HWND;
-    EditStart: Integer;
-    EditEnd: Integer;
-  end;
-
-function RangeText(const ARange: IUIAutomationTextRange): string;
-type
-  TRangeGetText = function(This: Pointer; MaxLength: Integer;
-    out Text: WideString): HRESULT; stdcall;
+function RangeText(const ARange: IUIAutomationTextRange;
+  AMaxLength: Integer): string;
 var
-  VTable: PPointer;
-  ReadText: TRangeGetText;
+  Reader: IUIAutomationTextRangeText;
   Raw: WideString;
 begin
-  // The imported GetText returns PChar. The method returns a BSTR, so call
-  // that slot directly.
   Result := '';
   if ARange = nil then
     Exit;
-  VTable := PPointer(Pointer(ARange)^);
-  Inc(VTable, 12);
-  ReadText := TRangeGetText(VTable^);
+  if not Supports(ARange, IUIAutomationTextRangeText, Reader) then
+    Exit;
   Raw := '';
-  if Failed(ReadText(Pointer(ARange), -1, Raw)) then
+  if Failed(Reader.GetText(AMaxLength, Raw)) then
     Exit;
   Result := string(Raw);
 end;
 
-procedure TrimRangeEdges(const ARange: IUIAutomationTextRange);
+procedure TrimRangeEdges(const ARange: IUIAutomationTextRange;
+  var AText: string);
 var
-  Text: string;
-  Moved: Integer;
+  Lead, Trail, I, Moved: Integer;
 begin
-  if ARange = nil then
+  if (ARange = nil) or (AText = '') then
     Exit;
-  Text := RangeText(ARange);
-  while (Text <> '') and (Text[Length(Text)] <= ' ') do
+  Trail := 0;
+  I := Length(AText);
+  while (I >= 1) and (AText[I] <= ' ') do
   begin
-    if Failed(ARange.MoveEndpointByUnit(TextPatternRangeEndpoint_End,
-      TextUnit_Character, -1, Moved)) or (Moved = 0) then
-      Break;
-    Text := RangeText(ARange);
+    Inc(Trail);
+    Dec(I);
   end;
-  while (Text <> '') and (Text[1] <= ' ') do
+  Lead := 0;
+  I := 1;
+  while (I <= Length(AText) - Trail) and (AText[I] <= ' ') do
   begin
-    if Failed(ARange.MoveEndpointByUnit(TextPatternRangeEndpoint_Start,
-      TextUnit_Character, 1, Moved)) or (Moved = 0) then
-      Break;
-    Text := RangeText(ARange);
+    Inc(Lead);
+    Inc(I);
   end;
+  if Trail > 0 then
+    ARange.MoveEndpointByUnit(TextPatternRangeEndpoint_End,
+      TextUnit_Character, -Trail, Moved);
+  if Lead > 0 then
+    ARange.MoveEndpointByUnit(TextPatternRangeEndpoint_Start,
+      TextUnit_Character, Lead, Moved);
+  if (Lead > 0) or (Trail > 0) then
+    AText := RangeText(ARange, MaxCaretWordChars + 1);
 end;
 
-function TryUiaCaretRead(out ARead: TCaretRead): Boolean;
-const
-  CLSCTX_INPROC_SERVER = 1;
+function TInputWorker.TryUiaCaretRead(out ARead: Pointer): Boolean;
 var
   Client: IUIAutomation;
   Element: IUIAutomationElement;
@@ -219,12 +296,13 @@ var
   Count, Index: Integer;
   Active: BOOL;
   Text: string;
+  Dest: PCaretRead;
 begin
   Result := False;
-  ARead := Default(TCaretRead);
-  Client := nil;
-  if Failed(CoCreateInstance(CLSID_CUIAutomation, nil, CLSCTX_INPROC_SERVER,
-    IUIAutomation, Client)) or (Client = nil) then
+  Dest := PCaretRead(ARead);
+  Dest^ := Default(TCaretRead);
+  Client := EnsureUiaClient;
+  if Client = nil then
     Exit;
   Element := nil;
   if Failed(Client.GetFocusedElement(Element)) or (Element = nil) then
@@ -243,12 +321,12 @@ begin
       Range := nil;
       if Failed(Ranges.GetElement(Index, Range)) or (Range = nil) then
         Continue;
-      Text := RangeText(Range);
+      Text := RangeText(Range, MaxSelectionChars + 1);
       if (Text = '') or (Length(Text) > MaxSelectionChars) then
         Continue;
-      ARead.Source := csSelected;
-      ARead.Text := Text;
-      ARead.Range := nil;
+      Dest^.Source := csSelected;
+      Dest^.Text := Text;
+      Dest^.Range := nil;
       Exit(True);
     end;
 
@@ -257,14 +335,14 @@ begin
     Exit;
   if Failed(Range.ExpandToEnclosingUnit(TextUnit_Word)) then
     Exit;
-  TrimRangeEdges(Range);
-  Text := RangeText(Range);
-  if (Text = '') or (Length(Text) > 128) or (Pos(' ', Text) > 0) or
+  Text := RangeText(Range, MaxCaretWordChars + 16);
+  TrimRangeEdges(Range, Text);
+  if (Text = '') or (Length(Text) > MaxCaretWordChars) or (Pos(' ', Text) > 0) or
      (Pos(#10, Text) > 0) or (Pos(#13, Text) > 0) then
     Exit;
-  ARead.Source := csUiaWord;
-  ARead.Text := Text;
-  ARead.Range := Range;
+  Dest^.Source := csUiaWord;
+  Dest^.Text := Text;
+  Dest^.Range := Range;
   Result := True;
 end;
 
@@ -320,25 +398,6 @@ begin
   ARead.EditStart := WordStart;
   ARead.EditEnd := WordEnd;
   Result := ARead.Text <> '';
-end;
-
-function TryReadCaretText(AWindow: HWND; out ARead: TCaretRead): Boolean;
-begin
-  ARead := Default(TCaretRead);
-  try
-    Result := TryUiaCaretRead(ARead);
-  except
-    Result := False;
-    ARead := Default(TCaretRead);
-  end;
-  if Result then
-    Exit;
-  try
-    Result := TryEditCaretRead(AWindow, ARead);
-  except
-    Result := False;
-    ARead := Default(TCaretRead);
-  end;
 end;
 
 function SelectCaretRead(const ARead: TCaretRead): Boolean;
@@ -403,19 +462,6 @@ begin
     Sleep(PasteHungDelayMs);
 end;
 
-{ The saved content is put back only while the clipboard still holds what this
-  program put there: its own sequence number, or the selection text that a
-  slow target copied after the wait ended. Anything else was placed by the
-  user or another program and is left alone. }
-procedure RestoreClipboardIfOwned(const ASnapshot: TClipboardSnapshot;
-  AOwnedSequence: DWORD; const ASelectedText, AConvertedText: string);
-begin
-  if (ClipboardSequence = AOwnedSequence) or
-     ((ASelectedText <> '') and ClipboardHoldsText(ASelectedText)) or
-     ((AConvertedText <> '') and ClipboardHoldsText(AConvertedText)) then
-    TryRestoreClipboard(ASnapshot);
-end;
-
 { A command chosen from the tray menu starts with the menu's own window in
   front; the text lives in the window that was active before. }
 procedure ActivateTargetWindow(ATarget: HWND);
@@ -464,40 +510,60 @@ procedure TInputWorker.ExecuteSelectionReplacement(const AItem: TInputWorkItem);
 var
   Snapshot: TClipboardSnapshot;
   CaptureResult: TClipboardCaptureResult;
-  OwnedSequence: DWORD;
+  OwnedSequence, BeforeCopySeq: DWORD;
   ClipboardTouched: Boolean;
   SelectedText: string;
   ConvertedText: string;
   Attempt: Integer;
-  Copied, Truncated, Prepared: Boolean;
+  Copied, Truncated, Prepared, CaretOk: Boolean;
   TargetLang: TLangKind;
   Caret: TCaretRead;
+  CaretPtr: Pointer;
 begin
   if AItem.ActivateTarget then
     ActivateTargetWindow(AItem.TargetWindow);
   if not IsItemCurrent(AItem) then
     Exit;
+  if not EnsureModifiersReleased then
+    Exit;
 
-  EnsureModifiersReleased;
   Prepared := False;
   SelectedText := '';
-  if AItem.FromCaret and TryReadCaretText(AItem.TargetWindow, Caret) then
+  Caret := Default(TCaretRead);
+  if AItem.FromCaret then
   begin
-    if AItem.CaseCycle then
-      ConvertedText := TransformCommandText(Caret.Text, AItem)
-    else
-      ConvertedText := ConvertForProcess(AItem.LearningProcess, Caret.Text);
-    if (ConvertedText = '') or (ConvertedText = Caret.Text) then
-    begin
-      NoteNothingToConvert(AItem.TargetWindow);
-      Exit;
+    CaretPtr := @Caret;
+    try
+      CaretOk := TryUiaCaretRead(CaretPtr);
+    except
+      CaretOk := False;
+      Caret := Default(TCaretRead);
     end;
-    if not IsTargetWindowValid(AItem.TargetWindow) then
-      Exit;
-    if SelectCaretRead(Caret) then
+    if not CaretOk then
+    try
+      CaretOk := TryEditCaretRead(AItem.TargetWindow, Caret);
+    except
+      CaretOk := False;
+      Caret := Default(TCaretRead);
+    end;
+    if CaretOk then
     begin
-      SelectedText := Caret.Text;
-      Prepared := True;
+      if AItem.CaseCycle then
+        ConvertedText := TransformCommandText(Caret.Text, AItem)
+      else
+        ConvertedText := ConvertForProcess(AItem.LearningProcess, Caret.Text);
+      if (ConvertedText = '') or (ConvertedText = Caret.Text) then
+      begin
+        NoteNothingToConvert(AItem.TargetWindow);
+        Exit;
+      end;
+      if not IsTargetWindowValid(AItem.TargetWindow) then
+        Exit;
+      if SelectCaretRead(Caret) then
+      begin
+        SelectedText := Caret.Text;
+        Prepared := True;
+      end;
     end;
   end;
 
@@ -528,14 +594,19 @@ begin
       SelectedText := '';
       for Attempt := 1 to SelectionCopyAttempts do
       begin
+        BeforeCopySeq := ClipboardSequence;
         if not TryCopySelection(AItem.TargetWindow) then
-          Continue;
-        Copied := WaitForClipboardText(SelectedText, Truncated);
+          Break;
+        Copied := WaitForClipboardText(BeforeCopySeq, SelectedText, Truncated);
         if Copied then
         begin
           OwnedSequence := ClipboardSequence;
           Break;
         end;
+        // If the target changed the clipboard (e.g. non-text content), do not
+        // send a second Ctrl+C.
+        if ClipboardSequence <> BeforeCopySeq then
+          Break;
       end;
 
       if not Copied then
@@ -574,22 +645,22 @@ begin
     WaitForPasteConsumed(AItem.TargetWindow);
     if AItem.CaseCycle then
     begin
-      if HookManager <> nil then
+      // A case change is repeated by double Right Shift; a transliteration
+      // is taken back by double Left Shift.
+      if AItem.Translit = tdNone then
       begin
-        // A case change is repeated by double Right Shift; a transliteration
-        // is taken back by double Left Shift.
-        if AItem.Translit = tdNone then
-          HookManager.RememberCaseText(ConvertedText)
-        else
-          HookManager.RememberSelectionConversion(SelectedText, ConvertedText);
-      end;
+        if Assigned(FOnRememberCase) then
+          FOnRememberCase(ConvertedText);
+      end
+      else if Assigned(FOnRememberSelection) then
+        FOnRememberSelection(SelectedText, ConvertedText);
     end
     else
     begin
       if Prepared and (Caret.Source <> csSelected) then
         RememberManualWord(AItem.LearningProcess, SelectedText);
-      if HookManager <> nil then
-        HookManager.RememberSelectionConversion(SelectedText, ConvertedText);
+      if Assigned(FOnRememberSelection) then
+        FOnRememberSelection(SelectedText, ConvertedText);
     end;
     if not AItem.CaseCycle and AppSettings.SwitchLayoutAfterSelection then
     begin
@@ -599,7 +670,7 @@ begin
     end;
   finally
     if ClipboardTouched then
-      RestoreClipboardIfOwned(Snapshot, OwnedSequence, SelectedText,
+      TryRestoreClipboardIfOwned(Snapshot, OwnedSequence, SelectedText,
         ConvertedText);
   end;
 end;
@@ -611,7 +682,7 @@ procedure TInputWorker.ExecuteReplaceBeforeCaret(const AItem: TInputWorkItem);
 var
   Snapshot: TClipboardSnapshot;
   CaptureResult: TClipboardCaptureResult;
-  OwnedSequence: DWORD;
+  OwnedSequence, BeforeCopySeq: DWORD;
   ClipboardTouched, Copied, Truncated: Boolean;
   Selected: string;
   Attempt: Integer;
@@ -619,7 +690,8 @@ var
 begin
   if not IsItemCurrent(AItem) then
     Exit;
-  EnsureModifiersReleased;
+  if not EnsureModifiersReleased then
+    Exit;
   if not TryCaptureClipboard(Snapshot, CaptureResult) then
   begin
     NoteClipboardRefused(CaptureResult);
@@ -644,14 +716,17 @@ begin
     Truncated := False;
     for Attempt := 1 to SelectionCopyAttempts do
     begin
+      BeforeCopySeq := ClipboardSequence;
       if not TryCopySelection(AItem.TargetWindow) then
-        Continue;
-      Copied := WaitForClipboardText(Selected, Truncated);
+        Break;
+      Copied := WaitForClipboardText(BeforeCopySeq, Selected, Truncated);
       if Copied then
       begin
         OwnedSequence := ClipboardSequence;
         Break;
       end;
+      if ClipboardSequence <> BeforeCopySeq then
+        Break;
     end;
     if not Copied or Truncated or
        (NormalizeLineBreaks(Selected) <> NormalizeLineBreaks(AItem.ExpectedText)) then
@@ -671,8 +746,8 @@ begin
     if not TryPasteClipboard(AItem.TargetWindow) then
       Exit;
     WaitForPasteConsumed(AItem.TargetWindow);
-    if HookManager <> nil then
-      HookManager.RememberSelectionConversion(AItem.ExpectedText, AItem.NewText);
+    if Assigned(FOnRememberSelection) then
+      FOnRememberSelection(AItem.ExpectedText, AItem.NewText);
     if AItem.SwitchLayoutAfter and AppSettings.SwitchLayoutAfterSelection then
     begin
       TargetLang := LayoutForConvertedText(AItem.NewText);
@@ -681,7 +756,7 @@ begin
     end;
   finally
     if ClipboardTouched then
-      RestoreClipboardIfOwned(Snapshot, OwnedSequence, Selected, AItem.NewText);
+      TryRestoreClipboardIfOwned(Snapshot, OwnedSequence, Selected, AItem.NewText);
   end;
 end;
 
@@ -691,7 +766,7 @@ begin
     ExecuteWork(AItem);
   except
     on E: Exception do
-      LogDiagnostic(dlError, deWorkerFailure, E.HelpContext,
+      LogDiagnostic(dlError, deWorkerFailure, ExceptionErrorCode(E),
         E.ClassName + ': ' + E.Message);
   end;
 end;
@@ -727,33 +802,45 @@ var
 begin
   Init := CoInitializeEx(nil, COINIT_APARTMENTTHREADED);
   try
-  while not Terminated do
-  begin
-    if FQueue.TryDequeueWork(Work) then
-    begin
-      RunWork(Work);
-      Continue;
-    end;
-    if FQueue.TryDequeueReplay(Captured) then
-    begin
-      SendMarkedReplay(Captured.VirtualKey, Captured.ScanCode,
-        Captured.Flags);
-      Continue;
-    end;
-    if FQueue.TryCompleteIfIdle then
-    begin
-      if FQueue.TryDequeueBackground(Work) then
+    try
+      while not Terminated do
       begin
-        RunWork(Work);
-        Continue;
+        if FQueue.IsStopping then
+        begin
+          // Only flush pending settings saves on shutdown; never inject
+          // SendInput into other windows after the hook is removed.
+          while FQueue.TryDequeueBackground(Work) do
+            RunWork(Work);
+          Break;
+        end;
+        if FQueue.TryDequeueWork(Work) then
+        begin
+          RunWork(Work);
+          Continue;
+        end;
+        if FQueue.TryDequeueReplay(Captured) then
+        begin
+          SendMarkedReplay(Captured.VirtualKey, Captured.ScanCode,
+            Captured.Flags);
+          Continue;
+        end;
+        if FQueue.TryCompleteIfIdle then
+        begin
+          if FQueue.TryDequeueBackground(Work) then
+          begin
+            RunWork(Work);
+            Continue;
+          end;
+          if FQueue.IsStopping then
+            Break;
+          FQueue.WaitForWork(250);
+        end;
       end;
-      if FQueue.IsStopping then
-        Break;
-      FQueue.WaitForWork(250);
+    finally
+      FUiaClient := nil;
     end;
-  end;
   finally
-    if Init = S_OK then
+    if (Init = S_OK) or (Init = S_FALSE) then
       CoUninitialize;
   end;
 end;

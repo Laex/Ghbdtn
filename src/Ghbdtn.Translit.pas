@@ -23,7 +23,8 @@ implementation
 
 uses
   System.SysUtils,
-  System.Character;
+  System.Character,
+  Ghbdtn.Layout;
 
 const
   CyrillicLower = 'абвгдеёжзийклмнопрстуфхцчшщъыьэюя';
@@ -37,19 +38,9 @@ const
   CyrillicForPairs: array[0..11] of string = (
     'ж', 'х', 'ц', 'ч', 'ш', 'ю', 'я', 'ё', 'е', 'ю', 'я', 'ё');
   CyrillicForLatin: array[0..25] of string = (
-    'а', 'б', 'ц', 'д', 'е', 'ф', 'г', 'х', 'и', 'й', 'к', 'л', 'м', 'н',
+    'а', 'б', 'к', 'д', 'е', 'ф', 'г', 'х', 'и', 'й', 'к', 'л', 'м', 'н',
     'о', 'п', 'к', 'р', 'с', 'т', 'у', 'в', 'в', 'кс', 'ы', 'з');
   LatinVowels = 'aeiouy';
-
-function IsLatinLetter(C: Char): Boolean;
-begin
-  Result := CharInSet(C, ['a'..'z', 'A'..'Z']);
-end;
-
-function IsCyrillicLetter(C: Char): Boolean;
-begin
-  Result := Pos(C.ToLower, CyrillicLower) > 0;
-end;
 
 function ToTranslit(const AText: string): string;
 var
@@ -59,7 +50,7 @@ var
   AllCaps: Boolean;
   Builder: TStringBuilder;
 begin
-  Builder := TStringBuilder.Create;
+  Builder := TStringBuilder.Create(Length(AText));
   try
     for I := 1 to Length(AText) do
     begin
@@ -94,9 +85,9 @@ end;
 function FromTranslit(const AText: string): string;
 var
   I, J, Len: Integer;
-  C: Char;
-  Lower, Token, Part: string;
-  Upper, Done: Boolean;
+  C, LowerC, NextLower: Char;
+  Token, Part: string;
+  Upper, AllCaps, Done, OpenQuote: Boolean;
   Builder: TStringBuilder;
 
   function PreviousIsLatin: Boolean;
@@ -109,19 +100,33 @@ var
     Result := (I > 1) and (Pos(AText[I - 1].ToLower, LatinVowels) > 0);
   end;
 
-  function WithCase(const ACyrillic: string; AUpperFirst: Boolean): string;
+  function IsAllCapsAt(APos, ASpan: Integer): Boolean;
+  var
+    PrevUp, NextUp: Boolean;
   begin
-    if AUpperFirst then
+    PrevUp := (APos > 1) and IsLatinLetter(AText[APos - 1]) and
+      AText[APos - 1].IsUpper;
+    NextUp := (APos + ASpan <= Len) and IsLatinLetter(AText[APos + ASpan]) and
+      AText[APos + ASpan].IsUpper;
+    Result := PrevUp or NextUp;
+  end;
+
+  function WithCase(const ACyrillic: string; AUpperFirst, AAllCaps: Boolean): string;
+  begin
+    if AUpperFirst and AAllCaps then
+      Result := ACyrillic.ToUpper
+    else if AUpperFirst then
       Result := ACyrillic.Substring(0, 1).ToUpper + ACyrillic.Substring(1)
     else
       Result := ACyrillic;
   end;
 
 begin
-  Builder := TStringBuilder.Create;
+  Builder := TStringBuilder.Create(Length(AText));
   try
     Len := Length(AText);
     I := 1;
+    OpenQuote := False;
     while I <= Len do
     begin
       C := AText[I];
@@ -129,68 +134,98 @@ begin
       begin
         if (I < Len) and (AText[I + 1] = '''') and PreviousIsLatin then
         begin
-          Builder.Append('ъ');
+          if AText[I - 1].IsUpper and IsAllCapsAt(I - 1, 1) then
+            Builder.Append('Ъ')
+          else
+            Builder.Append('ъ');
           Inc(I, 2);
           Continue;
         end;
-        if PreviousIsLatin then
-          Builder.Append('ь')
-        else
+        // A closing single quote matching an opening quote ('hello') stays a
+        // quote instead of becoming a soft sign.
+        if OpenQuote and PreviousIsLatin and
+           ((I = Len) or not IsLatinLetter(AText[I + 1])) then
+        begin
+          OpenQuote := False;
           Builder.Append(C);
+        end
+        else if PreviousIsLatin then
+        begin
+          if AText[I - 1].IsUpper and IsAllCapsAt(I - 1, 1) then
+            Builder.Append('Ь')
+          else
+            Builder.Append('ь');
+        end
+        else
+        begin
+          if (I < Len) and IsLatinLetter(AText[I + 1]) then
+            OpenQuote := True;
+          Builder.Append(C);
+        end;
         Inc(I);
         Continue;
       end;
       if not IsLatinLetter(C) then
       begin
+        if CharInSet(C, [#10, #13]) then
+          OpenQuote := False;
         Builder.Append(C);
         Inc(I);
         Continue;
       end;
       Upper := C.IsUpper;
-      Lower := C.ToLower;
-      if (I + 3 <= Len) and SameText(Copy(AText, I, 4), 'shch') then
+      LowerC := C.ToLower;
+      if (LowerC = 's') and (I + 3 <= Len) and
+         (AText[I + 1].ToLower = 'h') and (AText[I + 2].ToLower = 'c') and
+         (AText[I + 3].ToLower = 'h') then
       begin
-        Builder.Append(WithCase('щ', Upper));
+        Builder.Append(WithCase('щ', Upper, IsAllCapsAt(I, 4)));
         Inc(I, 4);
         Continue;
       end;
       Done := False;
       if I < Len then
       begin
-        Token := Lower + AText[I + 1].ToLower;
-        for J := Low(LatinPairs) to High(LatinPairs) do
-          if Token = LatinPairs[J] then
-          begin
-            Builder.Append(WithCase(CyrillicForPairs[J], Upper));
-            Inc(I, 2);
-            Done := True;
-            Break;
-          end;
+        NextLower := AText[I + 1].ToLower;
+        if CharInSet(NextLower, ['h', 's', 'u', 'a', 'o', 'e']) then
+        begin
+          Token := LowerC + NextLower;
+          for J := Low(LatinPairs) to High(LatinPairs) do
+            if Token = LatinPairs[J] then
+            begin
+              Builder.Append(WithCase(CyrillicForPairs[J], Upper,
+                IsAllCapsAt(I, 2)));
+              Inc(I, 2);
+              Done := True;
+              Break;
+            end;
+        end;
       end;
       if Done then
         Continue;
-      Part := CyrillicForLatin[Ord(Lower[1]) - Ord('a')];
-      if Lower = 'c' then
+      Part := CyrillicForLatin[Ord(LowerC) - Ord('a')];
+      if LowerC = 'c' then
       begin
         if (I < Len) and (Pos(AText[I + 1].ToLower, 'eiy') > 0) then
           Part := 'ц'
         else
           Part := 'к';
       end
-      else if Lower = 'e' then
+      else if LowerC = 'e' then
       begin
         // The apostrophe is a sign inside a word (pod''ezd), not its start.
         if not (PreviousIsLatin or ((I > 1) and (AText[I - 1] = ''''))) then
           Part := 'э';
       end
-      else if Lower = 'y' then
+      else if LowerC = 'y' then
       begin
         if PreviousIsVowel then
           Part := 'й'
         else
           Part := 'ы';
       end;
-      Builder.Append(WithCase(Part, Upper));
+      AllCaps := IsAllCapsAt(I, 1);
+      Builder.Append(WithCase(Part, Upper, AllCaps));
       Inc(I);
     end;
     Result := Builder.ToString;
