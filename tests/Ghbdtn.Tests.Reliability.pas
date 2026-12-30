@@ -21,6 +21,12 @@ type
     procedure DiagnosticsRotatesAndSurvivesLockedReset;
     [Test]
     procedure DarkerShadeResolvesSystemColor;
+    [Test]
+    procedure TypedLineTracksEditsTailCopyAndTrailingRuns;
+    [Test]
+    procedure LearningStoreLookupDecisionAndCapStampPreserveIndex;
+    [Test]
+    procedure SettingsConfigStampIncrementsAndLineFixFlagsAggregate;
   end;
 
 implementation
@@ -35,6 +41,8 @@ uses
   Ghbdtn.Colors,
   Ghbdtn.Diagnostics,
   Ghbdtn.Learning,
+  Ghbdtn.LearningStore,
+  Ghbdtn.LineBuffer,
   Ghbdtn.Settings;
 
 function UniqueTempFile(const APrefix, AExt: string): string;
@@ -179,6 +187,118 @@ begin
     Round(GetBValue(SysRgb) * 0.6)));
   Dark := DarkerShade(SysFace);
   Assert.AreEqual(Integer(Expected), Integer(Dark));
+end;
+
+procedure TReliabilityTests.TypedLineTracksEditsTailCopyAndTrailingRuns;
+var
+  Line: TTypedLine;
+  Word, Original, Converted: string;
+  I: Integer;
+begin
+  Line := Default(TTypedLine);
+  Assert.IsTrue(Line.IsEmpty);
+  Line.Append('g');
+  Line.Append('h');
+  Line.Append('b');
+  Line.Append('d');
+  Line.Append('t');
+  Line.Append('n');
+  Line.NoteDelimiter(False, True, #0);
+  Assert.AreEqual('ghbdtn ', Line.Text);
+  Assert.IsTrue(Line.HasLetter);
+  Assert.AreEqual(' ', Line.LastChar);
+  Assert.IsTrue(Line.TryLastWordBeforeSpaces(Word, Original, Converted));
+  Assert.AreEqual('ghbdtn', Word);
+  Assert.AreEqual('ghbdtn ', Original);
+  Assert.AreEqual('привет ', Converted);
+
+  Line.ReplaceTail(Length(Original), Converted);
+  Assert.AreEqual('привет ', Line.Text);
+  Assert.AreEqual('вет ', Line.TailCopy(4));
+
+  Line.Clear;
+  Line.Append('/');
+  Line.Append('/');
+  Line.Append('/');
+  Assert.IsFalse(Line.HasLetter);
+  Assert.IsTrue(Line.TryTrailingSymbolRun(Original, Converted));
+  Assert.AreEqual('///', Original);
+  Assert.AreEqual('...', Converted);
+
+  Line.NoteDelimiter(True, False, #0);
+  Assert.IsTrue(Line.IsEmpty);
+
+  for I := 1 to MaxLineChars + 30 do
+    Line.Append('a');
+  Assert.AreEqual(MaxLineChars, Line.CharLength);
+end;
+
+procedure TReliabilityTests.LearningStoreLookupDecisionAndCapStampPreserveIndex;
+var
+  Store: TLearningStore;
+  I: Integer;
+  Snap: TArray<TLearningSnapshotItem>;
+begin
+  Store := TLearningStore.Create;
+  try
+    Store.StoreLoaded('деплоить', LearningPromotionCount, 0, 'code.exe');
+    Store.StoreLoaded('ghbdtn', 0, LearningPromotionCount, AllApplicationsLearning);
+    Store.FinalizeLoad;
+
+    Assert.AreEqual(Integer(ldNeverSwitch),
+      Integer(Store.LookupDecision('деплоите', 'code.exe')));
+    Assert.AreEqual(Integer(ldPreferSwitch),
+      Integer(Store.LookupDecision('ghbdtn', 'notepad.exe')));
+    Assert.AreEqual(Integer(ldNone),
+      Integer(Store.LookupDecision('unknownword', 'notepad.exe')));
+
+    // Repeating rejections past the cap keeps the entry intact without dropping
+    // the stem index match.
+    for I := 1 to LearningScoreCap + 3 do
+      Store.Observe('деплоить', laRejectStrong, 'code.exe');
+    Assert.AreEqual(Integer(ldNeverSwitch),
+      Integer(Store.LookupDecision('деплоила', 'code.exe')));
+
+    Snap := Store.ExportSnapshot;
+    Assert.AreEqual(2, Integer(Length(Snap)));
+  finally
+    Store.Free;
+  end;
+end;
+
+procedure TReliabilityTests.SettingsConfigStampIncrementsAndLineFixFlagsAggregate;
+var
+  Settings: TSettings;
+  Stamp0, Stamp1, Stamp2: Integer;
+  Flags: TLineFixes;
+begin
+  Settings := TSettings.Create(UniqueTempFile('stamp', '.json'));
+  try
+    Stamp0 := Settings.ConfigStamp;
+    Settings.AddExclusion('custom-app.exe');
+    Stamp1 := Settings.ConfigStamp;
+    Assert.IsTrue(Stamp1 > Stamp0);
+
+    Settings.SetApplicationRule('custom-app.exe', False);
+    Stamp2 := Settings.ConfigStamp;
+    Assert.IsTrue(Stamp2 > Stamp1);
+
+    Settings.FixPunctuationSpacing := True;
+    Settings.FixLetterTypos := False;
+    Settings.CapitalizeSentences := True;
+    Settings.TypographicDash := True;
+    Settings.TypographicQuotes := False;
+    Settings.RemoveRepeatedWords := True;
+    Flags := Settings.LineFixFlags;
+    Assert.IsTrue(lfSpacing in Flags);
+    Assert.IsFalse(lfLetterTypos in Flags);
+    Assert.IsTrue(lfSentenceCapital in Flags);
+    Assert.IsTrue(lfDash in Flags);
+    Assert.IsFalse(lfQuotes in Flags);
+    Assert.IsTrue(lfRepeatedWord in Flags);
+  finally
+    Settings.Free;
+  end;
 end;
 
 initialization

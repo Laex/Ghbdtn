@@ -53,7 +53,12 @@ const
       'select send server service services settings setup show size so some sorry sql state stop string struct sure ' +
       'table test text than thank thanks their then there these thx top true two type unit update upload url use ' +
       'used user username value var view void warning web were when where who windows work world would wtf www xml ' +
-      'ya yeah year yep yes youtube '),
+      'ya yeah year yep yes youtube ' +
+      'aren''t async await backend checkbox chmod chown cmake compose constexpr devops dockerfile dropdown enum eslint ' +
+      'findstr frontend fullstack golang graphql grep hasn''t hotkey hotkeys ipconfig journalctl kafka kubectl linter ' +
+      'mkdir mongodb msbuild netstat nginx nullptr oauth pods postgres powershell prettier pytest rebase redis ' +
+      'refactor refactoring rmdir rustc scrollbar stash sudo systemctl they''d tooltip tracert tsconfig typeof typedef ' +
+      'vite we''d webhook webpack weren''t wget '),
     (Cost: 44; Words:
       'access account add address after american area art available based because before being best between big ' +
       'black board book books both car care center change check children city comments community company computer ' +
@@ -1259,7 +1264,11 @@ const
       'хорошая хорошее хорошие хороший хорошо хотел хотела хотели хотелось хотеть хотим хотите хотя хотят хочет ' +
       'хочешь хочу хуже цена центр цены чай час часа части часто часы чего чей человек чем чему через четверг четыре ' +
       'читаем читает читаете читаешь читал читала читали читать читаю читают что-нибудь что-то чтобы чье чьи чья шел ' +
-      'шесть школа шла шли экзамен экран эта эти это этот я январь января ясненько ясно '),
+      'шесть школа шла шли экзамен экран эта эти это этот я январь января ясненько ясно ' +
+      'баг буфер ветку вроде глянь давай давайте деплой договорились задачу имхо классно коммит кста логи лол мерж ' +
+      'минутку настроек обеда пасиб перезагрузи перезагрузить перезагрузка перезвони планерка попробуй попробуйте ' +
+      'пулл пуш раскладка раскладку реально сборка сборку секунду секундочку скину скинул скинь созвон созвонимся ' +
+      'спасиб срочно ссылку странно таки тест тесты успел успею фикс щас '),
     (Cost: 44; Words:
       'александр альбом армии берегу века вид впервые герой годов государственный греч группы двух длина доктор ' +
       'других европы занимает заслуженный затем игр из-за известен имеет исп истории итал клуб клуба коммуна коммуны ' +

@@ -10,7 +10,8 @@ uses
   Ghbdtn.Analyzer,
   Ghbdtn.Diagnostics,
   Ghbdtn.Hotkeys,
-  Ghbdtn.Learning;
+  Ghbdtn.Learning,
+  Ghbdtn.LearningStore;
 
 type
   TCaretHintMode = (chTimed, chFollow, chOff);
@@ -26,7 +27,7 @@ type
   TMarkerAnimation = (maSwell, maShrink, maSquare, maFlip, maWave, maFade);
 
 const
-  AllApplicationsLearning = '*';
+  AllApplicationsLearning = Ghbdtn.LearningStore.AllApplicationsLearning;
   SoundVolumeMax = 100;
   SoundVolumeDefault = 40;
 
@@ -38,14 +39,15 @@ type
     HeuristicMode: THeuristicMode;
   end;
 
-  TLearningView = record
-    Process: string;
-    Word: string;
-    Reject: Integer;
-    Prefer: Integer;
-    Blocks: Boolean;
-    Forces: Boolean;
-  end;
+  TLearningDecision = Ghbdtn.LearningStore.TLearningDecision;
+  TLearningView = Ghbdtn.LearningStore.TLearningView;
+
+const
+  ldNone = Ghbdtn.LearningStore.ldNone;
+  ldNeverSwitch = Ghbdtn.LearningStore.ldNeverSwitch;
+  ldPreferSwitch = Ghbdtn.LearningStore.ldPreferSwitch;
+
+type
 
   TApplicationRuleView = record
     Pattern: string;
@@ -95,13 +97,8 @@ type
     FEarlySwitchEnabled: Boolean;
     FEarlySwitchLetters: Integer;
     FApplicationRules: TObjectList<TApplicationRule>;
-    FLearning: TDictionary<string, TLearningEntry>;
-    FAppLearning: TObjectDictionary<string, TDictionary<string, TLearningEntry>>;
-    FLearningStemIndex: TObjectDictionary<TDictionary<string, TLearningEntry>,
-      TDictionary<string, TLearningEntry>>;
-    FLearningFamilyIndex: TObjectDictionary<TDictionary<string, TLearningEntry>,
-      TDictionary<Integer, TLearningEntry>>;
-    FLearningStamp: Integer;
+    FLearningStore: TLearningStore;
+    FConfigStamp: Integer;
     FSoundOnRussianInput: Boolean;
     FSoundOnSwitch: Boolean;
     FSoundVolume: Integer;
@@ -196,28 +193,17 @@ type
     procedure SetEarlySwitchLetters(AValue: Integer);
     procedure SetDefaults;
     procedure SetDefaultsUnlocked;
+    procedure BumpConfigStamp; inline;
     function LoadJsonFile(const APath: string): Boolean;
     procedure SaveToFileInternal(APreserveBackup: Boolean);
-    procedure InvalidateLearningIndex(ADict: TDictionary<string, TLearningEntry>);
-    procedure EnsureLearningIndex(ADict: TDictionary<string, TLearningEntry>;
-      out AStemMap: TDictionary<string, TLearningEntry>;
-      out AFamilyMap: TDictionary<Integer, TLearningEntry>);
-    procedure BoundDictionary(ADict: TDictionary<string, TLearningEntry>);
-    procedure BoundLearning;
-    function AppDictionary(const AProcess: string;
-      ACreate: Boolean): TDictionary<string, TLearningEntry>;
-    function FindPromoted(ADict: TDictionary<string, TLearningEntry>;
-      const AWord: string; out AEntry: TLearningEntry): Boolean;
-    function LookupLearning(const AWord, AProcess: string;
-      out AEntry: TLearningEntry): Boolean;
-    procedure StoreLearningUnlocked(const AWord: string;
-      AReject, APrefer: Integer; const AProcess: string = '');
     function FindOrAddRuleUnlocked(const APattern: string): TApplicationRule;
   public
     constructor Create(const AConfigPath: string = '');
     destructor Destroy; override;
     procedure LoadFromFile;
     procedure SaveToFile;
+    function ConfigStamp: Integer;
+    function LineFixFlags: TLineFixes;
     function IsProcessExcluded(const AProcessName: string): Boolean;
     procedure AddExclusion(const APattern: string);
     procedure ClearExclusions;
@@ -236,6 +222,8 @@ type
     procedure RemoveExclusion(const APattern: string);
     function ListApplicationRules: TArray<TApplicationRuleView>;
     procedure PinLearning(const AWord, AProcess: string; APreferSwitch: Boolean);
+    function LookupLearningDecision(const AWord: string;
+      const AProcess: string = ''): TLearningDecision;
     function IsNeverSwitchWord(const AWord: string;
       const AProcess: string = ''): Boolean;
     function IsPreferSwitchWord(const AWord: string;
@@ -313,26 +301,23 @@ const
     'dashlane.exe', 'enpass.exe', 'roboform.exe', 'nordpass.exe',
     'lastpass.exe', 'protonpass.exe');
 
-function WildcardMatch(const APattern, AValue: string): Boolean;
+function WildcardMatchLower(const APatternLower, AValueLower: string): Boolean;
 var
   P, V, Star, Retry: Integer;
-  Pattern, Value: string;
 begin
-  Pattern := LowerCase(APattern);
-  Value := LowerCase(AValue);
   P := 1;
   V := 1;
   Star := 0;
   Retry := 0;
-  while V <= Length(Value) do
+  while V <= Length(AValueLower) do
   begin
-    if (P <= Length(Pattern)) and
-       ((Pattern[P] = '?') or (Pattern[P] = Value[V])) then
+    if (P <= Length(APatternLower)) and
+       ((APatternLower[P] = '?') or (APatternLower[P] = AValueLower[V])) then
     begin
       Inc(P);
       Inc(V);
     end
-    else if (P <= Length(Pattern)) and (Pattern[P] = '*') then
+    else if (P <= Length(APatternLower)) and (APatternLower[P] = '*') then
     begin
       Star := P;
       Inc(P);
@@ -347,9 +332,9 @@ begin
     else
       Exit(False);
   end;
-  while (P <= Length(Pattern)) and (Pattern[P] = '*') do
+  while (P <= Length(APatternLower)) and (APatternLower[P] = '*') do
     Inc(P);
-  Result := P > Length(Pattern);
+  Result := P > Length(APatternLower);
 end;
 
 function ModeToString(AMode: THeuristicMode): string;
@@ -467,13 +452,11 @@ begin
   FExclusions.CaseSensitive := False;
   FCaseFixKept := TStringList.Create;
   FCaseFixKept.CaseSensitive := False;
+  FCaseFixKept.Sorted := True;
+  FCaseFixKept.Duplicates := dupIgnore;
   FApplicationRules := TObjectList<TApplicationRule>.Create(True);
-  FLearning := TDictionary<string, TLearningEntry>.Create;
-  FAppLearning := TObjectDictionary<string, TDictionary<string, TLearningEntry>>.Create([doOwnsValues]);
-  FLearningStemIndex := TObjectDictionary<TDictionary<string, TLearningEntry>,
-    TDictionary<string, TLearningEntry>>.Create([doOwnsValues]);
-  FLearningFamilyIndex := TObjectDictionary<TDictionary<string, TLearningEntry>,
-    TDictionary<Integer, TLearningEntry>>.Create([doOwnsValues]);
+  FLearningStore := TLearningStore.Create;
+  FConfigStamp := 1;
   SetDefaults;
 end;
 
@@ -483,10 +466,7 @@ begin
   try
     FLock.Acquire;
     try
-      FLearningFamilyIndex.Free;
-      FLearningStemIndex.Free;
-      FAppLearning.Free;
-      FLearning.Free;
+      FLearningStore.Free;
       FApplicationRules.Free;
       FExclusions.Free;
       FCaseFixKept.Free;
@@ -499,6 +479,38 @@ begin
   FFileLock.Free;
   FLock.Free;
   inherited Destroy;
+end;
+
+procedure TSettings.BumpConfigStamp;
+begin
+  TInterlocked.Increment(FConfigStamp);
+end;
+
+function TSettings.ConfigStamp: Integer;
+begin
+  Result := TInterlocked.CompareExchange(FConfigStamp, 0, 0);
+end;
+
+function TSettings.LineFixFlags: TLineFixes;
+begin
+  Result := [];
+  FLock.Acquire;
+  try
+    if FFixPunctuationSpacing then
+      Include(Result, lfSpacing);
+    if FFixLetterTypos then
+      Include(Result, lfLetterTypos);
+    if FCapitalizeSentences then
+      Include(Result, lfSentenceCapital);
+    if FTypographicDash then
+      Include(Result, lfDash);
+    if FTypographicQuotes then
+      Include(Result, lfQuotes);
+    if FRemoveRepeatedWords then
+      Include(Result, lfRepeatedWord);
+  finally
+    FLock.Release;
+  end;
 end;
 
 procedure TSettings.SetDefaults;
@@ -555,11 +567,8 @@ begin
   FExclusions.Add('wt.exe');
   FExclusions.Add('putty.exe');
   FApplicationRules.Clear;
-  FLearning.Clear;
-  FAppLearning.Clear;
-  FLearningStemIndex.Clear;
-  FLearningFamilyIndex.Clear;
-  FLearningStamp := 0;
+  FLearningStore.Clear;
+  BumpConfigStamp;
 end;
 
 function TSettings.GetHotkeys: THotkeyMap;
@@ -571,7 +580,12 @@ end;
 procedure TSettings.SetHotkeys(const AValue: THotkeyMap);
 begin
   FLock.Acquire;
-  try FHotkeys := AValue; finally FLock.Release; end;
+  try
+    FHotkeys := AValue;
+    BumpConfigStamp;
+  finally
+    FLock.Release;
+  end;
 end;
 
 function TSettings.TryFindHotkey(const AHotkey: THotkey;
@@ -639,7 +653,12 @@ end;
 procedure TSettings.SetSoundOnRussianInput(AValue: Boolean);
 begin
   FLock.Acquire;
-  try FSoundOnRussianInput := AValue; finally FLock.Release; end;
+  try
+    FSoundOnRussianInput := AValue;
+    BumpConfigStamp;
+  finally
+    FLock.Release;
+  end;
 end;
 
 function TSettings.GetSoundOnSwitch: Boolean;
@@ -651,7 +670,12 @@ end;
 procedure TSettings.SetSoundOnSwitch(AValue: Boolean);
 begin
   FLock.Acquire;
-  try FSoundOnSwitch := AValue; finally FLock.Release; end;
+  try
+    FSoundOnSwitch := AValue;
+    BumpConfigStamp;
+  finally
+    FLock.Release;
+  end;
 end;
 
 function TSettings.GetSoundVolume: Integer;
@@ -703,7 +727,12 @@ end;
 procedure TSettings.SetAutoSwitchEnabled(AValue: Boolean);
 begin
   FLock.Acquire;
-  try FAutoSwitchEnabled := AValue; finally FLock.Release; end;
+  try
+    FAutoSwitchEnabled := AValue;
+    BumpConfigStamp;
+  finally
+    FLock.Release;
+  end;
 end;
 
 function TSettings.GetAutoStart: Boolean;
@@ -727,7 +756,12 @@ end;
 procedure TSettings.SetHeuristicMode(AValue: THeuristicMode);
 begin
   FLock.Acquire;
-  try FHeuristicMode := AValue; finally FLock.Release; end;
+  try
+    FHeuristicMode := AValue;
+    BumpConfigStamp;
+  finally
+    FLock.Release;
+  end;
 end;
 
 function TSettings.GetDiagnosticsLevel: TDiagnosticsLevel;
@@ -895,7 +929,12 @@ end;
 procedure TSettings.SetPauseInFullscreen(AValue: Boolean);
 begin
   FLock.Acquire;
-  try FPauseInFullscreen := AValue; finally FLock.Release; end;
+  try
+    FPauseInFullscreen := AValue;
+    BumpConfigStamp;
+  finally
+    FLock.Release;
+  end;
 end;
 
 function TSettings.GetEnglishInSecureFields: Boolean;
@@ -963,20 +1002,32 @@ begin
 end;
 
 function TSettings.IsCaseFixKept(const AWord: string): Boolean;
+var
+  Lower: string;
 begin
+  if AWord = '' then
+    Exit(False);
+  Lower := LowerCase(AWord);
   FLock.Acquire;
-  try Result := FCaseFixKept.IndexOf(LowerCase(AWord)) >= 0; finally FLock.Release; end;
+  try
+    Result := FCaseFixKept.IndexOf(Lower) >= 0;
+  finally
+    FLock.Release;
+  end;
 end;
 
 procedure TSettings.KeepCaseFixWord(const AWord: string);
+var
+  Lower: string;
 begin
   if AWord = '' then
     Exit;
+  Lower := LowerCase(AWord);
   FLock.Acquire;
   try
-    if (FCaseFixKept.IndexOf(LowerCase(AWord)) < 0) and
-       (FCaseFixKept.Count < MaxCaseFixKept) then
-      FCaseFixKept.Add(LowerCase(AWord));
+    if (FCaseFixKept.Count < MaxCaseFixKept) and
+       (FCaseFixKept.IndexOf(Lower) < 0) then
+      FCaseFixKept.Add(Lower);
   finally
     FLock.Release;
   end;
@@ -1064,195 +1115,6 @@ procedure TSettings.SetHintOnFocusChange(AValue: Boolean);
 begin
   FLock.Acquire;
   try FHintOnFocusChange := AValue; finally FLock.Release; end;
-end;
-
-procedure TSettings.InvalidateLearningIndex(
-  ADict: TDictionary<string, TLearningEntry>);
-begin
-  if ADict = nil then
-    Exit;
-  FLearningStemIndex.Remove(ADict);
-  FLearningFamilyIndex.Remove(ADict);
-end;
-
-function EntryBeats(const ACandidate, ACurrent: TLearningEntry): Boolean;
-var
-  CandWeight, CurrWeight: Integer;
-begin
-  CandWeight := LearningEntryWeight(ACandidate);
-  CurrWeight := LearningEntryWeight(ACurrent);
-  Result := (CandWeight > CurrWeight) or
-    ((CandWeight = CurrWeight) and (ACandidate.Stamp > ACurrent.Stamp));
-end;
-
-procedure TSettings.EnsureLearningIndex(
-  ADict: TDictionary<string, TLearningEntry>;
-  out AStemMap: TDictionary<string, TLearningEntry>;
-  out AFamilyMap: TDictionary<Integer, TLearningEntry>);
-var
-  Pair: TPair<string, TLearningEntry>;
-  LowerKey, Stem: string;
-  FamId: Integer;
-  Existing: TLearningEntry;
-begin
-  if FLearningStemIndex.TryGetValue(ADict, AStemMap) and
-     FLearningFamilyIndex.TryGetValue(ADict, AFamilyMap) then
-    Exit;
-  AStemMap := TDictionary<string, TLearningEntry>.Create;
-  AFamilyMap := TDictionary<Integer, TLearningEntry>.Create;
-  for Pair in ADict do
-  begin
-    if not (LearningBlocksSwitch(Pair.Value) or LearningForcesSwitch(Pair.Value)) then
-      Continue;
-    LowerKey := Pair.Key.ToLower;
-    Stem := LearningWordStem(LowerKey);
-    if Length(Stem) >= MinLearningStemLength then
-      if (not AStemMap.TryGetValue(Stem, Existing)) or
-         EntryBeats(Pair.Value, Existing) then
-        AStemMap.AddOrSetValue(Stem, Pair.Value);
-    FamId := LearningFamilyId(LowerKey);
-    if FamId > 0 then
-      if (not AFamilyMap.TryGetValue(FamId, Existing)) or
-         EntryBeats(Pair.Value, Existing) then
-        AFamilyMap.AddOrSetValue(FamId, Pair.Value);
-  end;
-  FLearningStemIndex.AddOrSetValue(ADict, AStemMap);
-  FLearningFamilyIndex.AddOrSetValue(ADict, AFamilyMap);
-end;
-
-procedure TSettings.BoundDictionary(ADict: TDictionary<string, TLearningEntry>);
-var
-  Pair: TPair<string, TLearningEntry>;
-  VictimKey: string;
-  VictimWeight: Integer;
-  VictimStamp: Integer;
-  Weight: Integer;
-  RemovedAny: Boolean;
-begin
-  if ADict = nil then
-    Exit;
-  RemovedAny := False;
-  while ADict.Count > MaxLearningEntries do
-  begin
-    VictimKey := '';
-    VictimWeight := MaxInt;
-    VictimStamp := MaxInt;
-    for Pair in ADict do
-    begin
-      Weight := LearningEntryWeight(Pair.Value);
-      if (Weight < VictimWeight) or
-         ((Weight = VictimWeight) and (Pair.Value.Stamp < VictimStamp)) then
-      begin
-        VictimKey := Pair.Key;
-        VictimWeight := Weight;
-        VictimStamp := Pair.Value.Stamp;
-      end;
-    end;
-    if VictimKey = '' then
-      Break;
-    ADict.Remove(VictimKey);
-    RemovedAny := True;
-  end;
-  if RemovedAny then
-    InvalidateLearningIndex(ADict);
-end;
-
-procedure TSettings.BoundLearning;
-begin
-  BoundDictionary(FLearning);
-end;
-
-function TSettings.AppDictionary(const AProcess: string;
-  ACreate: Boolean): TDictionary<string, TLearningEntry>;
-var
-  Key: string;
-begin
-  Key := LowerCase(ExtractFileName(AProcess));
-  if Key = '' then
-    Exit(FLearning);
-  if not FAppLearning.TryGetValue(Key, Result) then
-  begin
-    Result := nil;
-    if not ACreate then
-      Exit;
-    Result := TDictionary<string, TLearningEntry>.Create;
-    FAppLearning.Add(Key, Result);
-  end;
-end;
-
-function TSettings.FindPromoted(ADict: TDictionary<string, TLearningEntry>;
-  const AWord: string; out AEntry: TLearningEntry): Boolean;
-var
-  StemMap: TDictionary<string, TLearningEntry>;
-  FamilyMap: TDictionary<Integer, TLearningEntry>;
-  LowerWord, Stem: string;
-  FamId: Integer;
-  Best: TLearningEntry;
-  Have: Boolean;
-begin
-  Result := False;
-  if (ADict = nil) or (AWord = '') then
-    Exit;
-  if ADict.TryGetValue(AWord, AEntry) and
-     (LearningBlocksSwitch(AEntry) or LearningForcesSwitch(AEntry)) then
-    Exit(True);
-  EnsureLearningIndex(ADict, StemMap, FamilyMap);
-  Have := False;
-  Best := Default(TLearningEntry);
-  LowerWord := AWord.ToLower;
-  Stem := LearningWordStem(LowerWord);
-  if (Length(Stem) >= MinLearningStemLength) and
-     StemMap.TryGetValue(Stem, AEntry) then
-  begin
-    Best := AEntry;
-    Have := True;
-  end;
-  FamId := LearningFamilyId(LowerWord);
-  if (FamId > 0) and FamilyMap.TryGetValue(FamId, AEntry) then
-    if (not Have) or EntryBeats(AEntry, Best) then
-    begin
-      Best := AEntry;
-      Have := True;
-    end;
-  if Have then
-  begin
-    AEntry := Best;
-    Result := True;
-  end;
-end;
-
-procedure TSettings.StoreLearningUnlocked(const AWord: string;
-  AReject, APrefer: Integer; const AProcess: string);
-var
-  Key: string;
-  Entry: TLearningEntry;
-  Dict: TDictionary<string, TLearningEntry>;
-begin
-  Key := NormalizeAnalyzedWord(AWord);
-  if Key = '' then
-    Exit;
-  if AReject < 0 then
-    AReject := 0;
-  if APrefer < 0 then
-    APrefer := 0;
-  if AReject > LearningScoreCap then
-    AReject := LearningScoreCap;
-  if APrefer > LearningScoreCap then
-    APrefer := LearningScoreCap;
-  if (AReject = 0) and (APrefer = 0) then
-    Exit;
-  Dict := AppDictionary(AProcess, True);
-  if not Dict.TryGetValue(Key, Entry) then
-    Entry := Default(TLearningEntry);
-  if AReject > Entry.Reject then
-    Entry.Reject := AReject;
-  if APrefer > Entry.Prefer then
-    Entry.Prefer := APrefer;
-  Inc(FLearningStamp);
-  Entry.Stamp := FLearningStamp;
-  Dict.AddOrSetValue(Key, Entry);
-  InvalidateLearningIndex(Dict);
-  BoundDictionary(Dict);
 end;
 
 { TryGetValue clears its out value when the key is missing, which would turn
@@ -1429,14 +1291,14 @@ begin
       begin
         Count := StrToIntDef(Pair.JsonValue.Value, 0);
         if Count > 0 then
-          StoreLearningUnlocked(Pair.JsonString.Value, Count, 0);
+          FLearningStore.StoreLoaded(Pair.JsonString.Value, Count, 0);
       end;
     end
     else if Root.Values['NeverSwitchWords'] is TJSONArray then
     begin
       ArrayValue := TJSONArray(Root.Values['NeverSwitchWords']);
       for I := 0 to ArrayValue.Count - 1 do
-        StoreLearningUnlocked(ArrayValue.Items[I].Value,
+        FLearningStore.StoreLoaded(ArrayValue.Items[I].Value,
           LearningPromotionCount, 0);
     end;
 
@@ -1447,7 +1309,7 @@ begin
       begin
         Count := StrToIntDef(Pair.JsonValue.Value, 0);
         if Count > 0 then
-          StoreLearningUnlocked(Pair.JsonString.Value, 0, Count);
+          FLearningStore.StoreLoaded(Pair.JsonString.Value, 0, Count);
       end;
     end;
 
@@ -1466,7 +1328,7 @@ begin
           begin
             Count := StrToIntDef(LearningObject.Pairs[I].JsonValue.Value, 0);
             if Count > 0 then
-              StoreLearningUnlocked(LearningObject.Pairs[I].JsonString.Value,
+              FLearningStore.StoreLoaded(LearningObject.Pairs[I].JsonString.Value,
                 Count, 0, Pair.JsonString.Value);
           end;
         end;
@@ -1477,13 +1339,14 @@ begin
           begin
             Count := StrToIntDef(LearningObject.Pairs[I].JsonValue.Value, 0);
             if Count > 0 then
-              StoreLearningUnlocked(LearningObject.Pairs[I].JsonString.Value,
+              FLearningStore.StoreLoaded(LearningObject.Pairs[I].JsonString.Value,
                 0, Count, Pair.JsonString.Value);
           end;
         end;
       end;
     end;
-    BoundLearning;
+    FLearningStore.FinalizeLoad;
+    BumpConfigStamp;
     Result := True;
     finally
       FLock.Release;
@@ -1600,13 +1463,57 @@ procedure TSettings.SaveToFileInternal(APreserveBackup: Boolean);
 const
   ReplaceAttempts = 3;
   ReplaceRetryMs = 25;
+type
+  TSettingsSnapshot = record
+    SoundOnRussianInput: Boolean;
+    SoundOnSwitch: Boolean;
+    SoundVolume: Integer;
+    DoubleLeftShiftEnabled: Boolean;
+    SwitchLayoutAfterSelection: Boolean;
+    AutoSwitchEnabled: Boolean;
+    AutoStart: Boolean;
+    HeuristicMode: THeuristicMode;
+    DiagnosticsLevel: TDiagnosticsLevel;
+    CaretHintOffsetX: Integer;
+    CaretHintOffsetY: Integer;
+    CaretHintMode: TCaretHintMode;
+    CaretHintFlash: Boolean;
+    CaretHintAnimate: Boolean;
+    MouseMarkerAnimate: Boolean;
+    MouseMarkerAnimation: TMarkerAnimation;
+    HideSystemIndicator: Boolean;
+    CaretAutomationBackground: Boolean;
+    MouseMarker: TMouseMarkerMode;
+    HintOnFocusChange: Boolean;
+    FixInitialCaps: Boolean;
+    FixCapsLock: Boolean;
+    FixPunctuationSpacing: Boolean;
+    FixLetterTypos: Boolean;
+    CapitalizeSentences: Boolean;
+    TypographicDash: Boolean;
+    TypographicQuotes: Boolean;
+    RemoveRepeatedWords: Boolean;
+    PauseInFullscreen: Boolean;
+    EnglishInSecureFields: Boolean;
+    DoubleCtrlEnabled: Boolean;
+    RightCtrlSwitchEnabled: Boolean;
+    EarlySwitchEnabled: Boolean;
+    EarlySwitchLetters: Integer;
+    Hotkeys: THotkeyMap;
+    Exclusions: TArray<string>;
+    CaseFixKept: TArray<string>;
+    Rules: TArray<TApplicationRuleView>;
+    Learning: TArray<TLearningSnapshotItem>;
+  end;
 var
+  Snap: TSettingsSnapshot;
   Root, RulesObject, RuleObject, LearningObject, PreferObject, AppRoot,
     AppObject: TJSONObject;
   ExclusionsArray, KeptArray: TJSONArray;
+  AppGroups: TDictionary<string, TJSONObject>;
   Rule: TApplicationRule;
-  Pair: TPair<string, TLearningEntry>;
-  AppPair: TPair<string, TDictionary<string, TLearningEntry>>;
+  RuleView: TApplicationRuleView;
+  LearnItem: TLearningSnapshotItem;
   I, Attempt: Integer;
   Path, TempPath, BackupPath, Dir: string;
   BackupPtr: PChar;
@@ -1620,115 +1527,183 @@ begin
     ForceDirectories(Dir);
   TempPath := Path + '.tmp';
   BackupPath := Path + '.bak';
+
+  // Copy state under FLock so JSON construction and disk I/O never stall the
+  // keyboard hook.
+  Snap := Default(TSettingsSnapshot);
+  FLock.Acquire;
+  try
+    Snap.SoundOnRussianInput := FSoundOnRussianInput;
+    Snap.SoundOnSwitch := FSoundOnSwitch;
+    Snap.SoundVolume := FSoundVolume;
+    Snap.DoubleLeftShiftEnabled := FDoubleLeftShiftEnabled;
+    Snap.SwitchLayoutAfterSelection := FSwitchLayoutAfterSelection;
+    Snap.AutoSwitchEnabled := FAutoSwitchEnabled;
+    Snap.AutoStart := FAutoStart;
+    Snap.HeuristicMode := FHeuristicMode;
+    Snap.DiagnosticsLevel := FDiagnosticsLevel;
+    Snap.CaretHintOffsetX := FCaretHintOffsetX;
+    Snap.CaretHintOffsetY := FCaretHintOffsetY;
+    Snap.CaretHintMode := FCaretHintMode;
+    Snap.CaretHintFlash := FCaretHintFlash;
+    Snap.CaretHintAnimate := FCaretHintAnimate;
+    Snap.MouseMarkerAnimate := FMouseMarkerAnimate;
+    Snap.MouseMarkerAnimation := FMouseMarkerAnimation;
+    Snap.HideSystemIndicator := FHideSystemIndicator;
+    Snap.CaretAutomationBackground := FCaretAutomationBackground;
+    Snap.MouseMarker := FMouseMarker;
+    Snap.HintOnFocusChange := FHintOnFocusChange;
+    Snap.FixInitialCaps := FFixInitialCaps;
+    Snap.FixCapsLock := FFixCapsLock;
+    Snap.FixPunctuationSpacing := FFixPunctuationSpacing;
+    Snap.FixLetterTypos := FFixLetterTypos;
+    Snap.CapitalizeSentences := FCapitalizeSentences;
+    Snap.TypographicDash := FTypographicDash;
+    Snap.TypographicQuotes := FTypographicQuotes;
+    Snap.RemoveRepeatedWords := FRemoveRepeatedWords;
+    Snap.PauseInFullscreen := FPauseInFullscreen;
+    Snap.EnglishInSecureFields := FEnglishInSecureFields;
+    Snap.DoubleCtrlEnabled := FDoubleCtrlEnabled;
+    Snap.RightCtrlSwitchEnabled := FRightCtrlSwitchEnabled;
+    Snap.EarlySwitchEnabled := FEarlySwitchEnabled;
+    Snap.EarlySwitchLetters := FEarlySwitchLetters;
+    Snap.Hotkeys := FHotkeys;
+    SetLength(Snap.Exclusions, FExclusions.Count);
+    for I := 0 to FExclusions.Count - 1 do
+      Snap.Exclusions[I] := FExclusions[I];
+    SetLength(Snap.CaseFixKept, FCaseFixKept.Count);
+    for I := 0 to FCaseFixKept.Count - 1 do
+      Snap.CaseFixKept[I] := FCaseFixKept[I];
+    SetLength(Snap.Rules, FApplicationRules.Count);
+    I := 0;
+    for Rule in FApplicationRules do
+    begin
+      Snap.Rules[I].Pattern := Rule.Pattern;
+      Snap.Rules[I].HasAutoSwitch := Rule.HasAutoSwitch;
+      Snap.Rules[I].AutoSwitchEnabled := Rule.AutoSwitchEnabled;
+      Snap.Rules[I].HasSoundOnRussianInput := Rule.HasSoundOnRussianInput;
+      Snap.Rules[I].SoundOnRussianInput := Rule.SoundOnRussianInput;
+      Snap.Rules[I].HasSoundOnSwitch := Rule.HasSoundOnSwitch;
+      Snap.Rules[I].SoundOnSwitch := Rule.SoundOnSwitch;
+      Snap.Rules[I].HasHeuristicMode := Rule.HasHeuristicMode;
+      Snap.Rules[I].HeuristicMode := Rule.HeuristicMode;
+      Inc(I);
+    end;
+    Snap.Learning := FLearningStore.ExportSnapshot;
+  finally
+    FLock.Release;
+  end;
+
   Root := TJSONObject.Create;
   try
-    FLock.Acquire;
-    try
     Root.AddPair('SchemaVersion', TJSONNumber.Create(SettingsSchemaVersion));
-    Root.AddPair('SoundOnRussianInput', TJSONBool.Create(FSoundOnRussianInput));
-    Root.AddPair('SoundOnSwitch', TJSONBool.Create(FSoundOnSwitch));
-    Root.AddPair('SoundVolume', TJSONNumber.Create(FSoundVolume));
+    Root.AddPair('SoundOnRussianInput', TJSONBool.Create(Snap.SoundOnRussianInput));
+    Root.AddPair('SoundOnSwitch', TJSONBool.Create(Snap.SoundOnSwitch));
+    Root.AddPair('SoundVolume', TJSONNumber.Create(Snap.SoundVolume));
     Root.AddPair('DoubleLeftShiftEnabled',
-      TJSONBool.Create(FDoubleLeftShiftEnabled));
+      TJSONBool.Create(Snap.DoubleLeftShiftEnabled));
     Root.AddPair('SwitchLayoutAfterSelection',
-      TJSONBool.Create(FSwitchLayoutAfterSelection));
-    Root.AddPair('AutoSwitchEnabled', TJSONBool.Create(FAutoSwitchEnabled));
-    Root.AddPair('AutoStart', TJSONBool.Create(FAutoStart));
-    Root.AddPair('HeuristicMode', ModeToString(FHeuristicMode));
-    Root.AddPair('DiagnosticsLevel', DiagnosticsToString(FDiagnosticsLevel));
-    Root.AddPair('CaretHintOffsetX', TJSONNumber.Create(FCaretHintOffsetX));
-    Root.AddPair('CaretHintOffsetY', TJSONNumber.Create(FCaretHintOffsetY));
-    Root.AddPair('CaretHintMode', CaretHintModeToString(FCaretHintMode));
-    Root.AddPair('CaretHintFlash', TJSONBool.Create(FCaretHintFlash));
-    Root.AddPair('CaretHintAnimate', TJSONBool.Create(FCaretHintAnimate));
-    Root.AddPair('MouseMarkerAnimate', TJSONBool.Create(FMouseMarkerAnimate));
+      TJSONBool.Create(Snap.SwitchLayoutAfterSelection));
+    Root.AddPair('AutoSwitchEnabled', TJSONBool.Create(Snap.AutoSwitchEnabled));
+    Root.AddPair('AutoStart', TJSONBool.Create(Snap.AutoStart));
+    Root.AddPair('HeuristicMode', ModeToString(Snap.HeuristicMode));
+    Root.AddPair('DiagnosticsLevel', DiagnosticsToString(Snap.DiagnosticsLevel));
+    Root.AddPair('CaretHintOffsetX', TJSONNumber.Create(Snap.CaretHintOffsetX));
+    Root.AddPair('CaretHintOffsetY', TJSONNumber.Create(Snap.CaretHintOffsetY));
+    Root.AddPair('CaretHintMode', CaretHintModeToString(Snap.CaretHintMode));
+    Root.AddPair('CaretHintFlash', TJSONBool.Create(Snap.CaretHintFlash));
+    Root.AddPair('CaretHintAnimate', TJSONBool.Create(Snap.CaretHintAnimate));
+    Root.AddPair('MouseMarkerAnimate', TJSONBool.Create(Snap.MouseMarkerAnimate));
     Root.AddPair('MouseMarkerAnimation',
-      MarkerAnimationToString(FMouseMarkerAnimation));
-    Root.AddPair('HideSystemIndicator', TJSONBool.Create(FHideSystemIndicator));
+      MarkerAnimationToString(Snap.MouseMarkerAnimation));
+    Root.AddPair('HideSystemIndicator', TJSONBool.Create(Snap.HideSystemIndicator));
     Root.AddPair('CaretAutomationBackground',
-      TJSONBool.Create(FCaretAutomationBackground));
-    Root.AddPair('MouseMarker', MouseMarkerModeToString(FMouseMarker));
-    Root.AddPair('HintOnFocusChange', TJSONBool.Create(FHintOnFocusChange));
+      TJSONBool.Create(Snap.CaretAutomationBackground));
+    Root.AddPair('MouseMarker', MouseMarkerModeToString(Snap.MouseMarker));
+    Root.AddPair('HintOnFocusChange', TJSONBool.Create(Snap.HintOnFocusChange));
     ExclusionsArray := TJSONArray.Create;
-    for I := 0 to FExclusions.Count - 1 do
-      ExclusionsArray.Add(FExclusions[I]);
+    for I := 0 to High(Snap.Exclusions) do
+      ExclusionsArray.Add(Snap.Exclusions[I]);
     Root.AddPair('Exclusions', ExclusionsArray);
-    Root.AddPair('FixInitialCaps', TJSONBool.Create(FFixInitialCaps));
-    Root.AddPair('FixCapsLock', TJSONBool.Create(FFixCapsLock));
+    Root.AddPair('FixInitialCaps', TJSONBool.Create(Snap.FixInitialCaps));
+    Root.AddPair('FixCapsLock', TJSONBool.Create(Snap.FixCapsLock));
     Root.AddPair('FixPunctuationSpacing',
-      TJSONBool.Create(FFixPunctuationSpacing));
-    Root.AddPair('FixLetterTypos', TJSONBool.Create(FFixLetterTypos));
-    Root.AddPair('CapitalizeSentences', TJSONBool.Create(FCapitalizeSentences));
-    Root.AddPair('TypographicDash', TJSONBool.Create(FTypographicDash));
-    Root.AddPair('TypographicQuotes', TJSONBool.Create(FTypographicQuotes));
-    Root.AddPair('RemoveRepeatedWords', TJSONBool.Create(FRemoveRepeatedWords));
-    Root.AddPair('PauseInFullscreen', TJSONBool.Create(FPauseInFullscreen));
-    Root.AddPair('EnglishInSecureFields', TJSONBool.Create(FEnglishInSecureFields));
-    Root.AddPair('DoubleCtrlEnabled', TJSONBool.Create(FDoubleCtrlEnabled));
+      TJSONBool.Create(Snap.FixPunctuationSpacing));
+    Root.AddPair('FixLetterTypos', TJSONBool.Create(Snap.FixLetterTypos));
+    Root.AddPair('CapitalizeSentences', TJSONBool.Create(Snap.CapitalizeSentences));
+    Root.AddPair('TypographicDash', TJSONBool.Create(Snap.TypographicDash));
+    Root.AddPair('TypographicQuotes', TJSONBool.Create(Snap.TypographicQuotes));
+    Root.AddPair('RemoveRepeatedWords', TJSONBool.Create(Snap.RemoveRepeatedWords));
+    Root.AddPair('PauseInFullscreen', TJSONBool.Create(Snap.PauseInFullscreen));
+    Root.AddPair('EnglishInSecureFields', TJSONBool.Create(Snap.EnglishInSecureFields));
+    Root.AddPair('DoubleCtrlEnabled', TJSONBool.Create(Snap.DoubleCtrlEnabled));
     Root.AddPair('RightCtrlSwitchEnabled',
-      TJSONBool.Create(FRightCtrlSwitchEnabled));
-    Root.AddPair('EarlySwitchEnabled', TJSONBool.Create(FEarlySwitchEnabled));
-    Root.AddPair('EarlySwitchLetters', TJSONNumber.Create(FEarlySwitchLetters));
-    Root.AddPair('Hotkeys', HotkeysToJson(FHotkeys));
+      TJSONBool.Create(Snap.RightCtrlSwitchEnabled));
+    Root.AddPair('EarlySwitchEnabled', TJSONBool.Create(Snap.EarlySwitchEnabled));
+    Root.AddPair('EarlySwitchLetters', TJSONNumber.Create(Snap.EarlySwitchLetters));
+    Root.AddPair('Hotkeys', HotkeysToJson(Snap.Hotkeys));
     KeptArray := TJSONArray.Create;
-    for I := 0 to FCaseFixKept.Count - 1 do
-      KeptArray.Add(FCaseFixKept[I]);
+    for I := 0 to High(Snap.CaseFixKept) do
+      KeptArray.Add(Snap.CaseFixKept[I]);
     Root.AddPair('CaseFixKept', KeptArray);
 
     RulesObject := TJSONObject.Create;
-    for Rule in FApplicationRules do
+    for RuleView in Snap.Rules do
     begin
       RuleObject := TJSONObject.Create;
-      if Rule.HasAutoSwitch then
+      if RuleView.HasAutoSwitch then
         RuleObject.AddPair('AutoSwitchEnabled',
-          TJSONBool.Create(Rule.AutoSwitchEnabled));
-      if Rule.HasSoundOnRussianInput then
+          TJSONBool.Create(RuleView.AutoSwitchEnabled));
+      if RuleView.HasSoundOnRussianInput then
         RuleObject.AddPair('SoundOnRussianInput',
-          TJSONBool.Create(Rule.SoundOnRussianInput));
-      if Rule.HasSoundOnSwitch then
+          TJSONBool.Create(RuleView.SoundOnRussianInput));
+      if RuleView.HasSoundOnSwitch then
         RuleObject.AddPair('SoundOnSwitch',
-          TJSONBool.Create(Rule.SoundOnSwitch));
-      if Rule.HasHeuristicMode then
-        RuleObject.AddPair('HeuristicMode', ModeToString(Rule.HeuristicMode));
-      RulesObject.AddPair(Rule.Pattern, RuleObject);
+          TJSONBool.Create(RuleView.SoundOnSwitch));
+      if RuleView.HasHeuristicMode then
+        RuleObject.AddPair('HeuristicMode', ModeToString(RuleView.HeuristicMode));
+      RulesObject.AddPair(RuleView.Pattern, RuleObject);
     end;
     Root.AddPair('ApplicationRules', RulesObject);
 
     LearningObject := TJSONObject.Create;
     PreferObject := TJSONObject.Create;
-    for Pair in FLearning do
-    begin
-      if Pair.Value.Reject > 0 then
-        LearningObject.AddPair(Pair.Key, TJSONNumber.Create(Pair.Value.Reject));
-      if Pair.Value.Prefer > 0 then
-        PreferObject.AddPair(Pair.Key, TJSONNumber.Create(Pair.Value.Prefer));
+    AppRoot := TJSONObject.Create;
+    AppGroups := TDictionary<string, TJSONObject>.Create;
+    try
+      for LearnItem in Snap.Learning do
+      begin
+        if LearnItem.Process = '' then
+        begin
+          if LearnItem.Reject > 0 then
+            LearningObject.AddPair(LearnItem.Word, TJSONNumber.Create(LearnItem.Reject));
+          if LearnItem.Prefer > 0 then
+            PreferObject.AddPair(LearnItem.Word, TJSONNumber.Create(LearnItem.Prefer));
+        end
+        else
+        begin
+          if not AppGroups.TryGetValue(LearnItem.Process, AppObject) then
+          begin
+            AppObject := TJSONObject.Create;
+            AppObject.AddPair('Never', TJSONObject.Create);
+            AppObject.AddPair('Prefer', TJSONObject.Create);
+            AppRoot.AddPair(LearnItem.Process, AppObject);
+            AppGroups.Add(LearnItem.Process, AppObject);
+          end;
+          if LearnItem.Reject > 0 then
+            TJSONObject(AppObject.Values['Never']).AddPair(
+              LearnItem.Word, TJSONNumber.Create(LearnItem.Reject));
+          if LearnItem.Prefer > 0 then
+            TJSONObject(AppObject.Values['Prefer']).AddPair(
+              LearnItem.Word, TJSONNumber.Create(LearnItem.Prefer));
+        end;
+      end;
+    finally
+      AppGroups.Free;
     end;
     Root.AddPair('NeverSwitchLearning', LearningObject);
     Root.AddPair('PreferSwitchLearning', PreferObject);
-
-    AppRoot := TJSONObject.Create;
-    for AppPair in FAppLearning do
-    begin
-      if AppPair.Value.Count = 0 then
-        Continue;
-      AppObject := TJSONObject.Create;
-      LearningObject := TJSONObject.Create;
-      PreferObject := TJSONObject.Create;
-      for Pair in AppPair.Value do
-      begin
-        if Pair.Value.Reject > 0 then
-          LearningObject.AddPair(Pair.Key, TJSONNumber.Create(Pair.Value.Reject));
-        if Pair.Value.Prefer > 0 then
-          PreferObject.AddPair(Pair.Key, TJSONNumber.Create(Pair.Value.Prefer));
-      end;
-      AppObject.AddPair('Never', LearningObject);
-      AppObject.AddPair('Prefer', PreferObject);
-      AppRoot.AddPair(AppPair.Key, AppObject);
-    end;
     Root.AddPair('ApplicationLearning', AppRoot);
-    finally
-      FLock.Release;
-    end;
 
     try
       WriteUtf8NoBomFlushed(TempPath, Root.Format(2));
@@ -1783,17 +1758,18 @@ end;
 function TSettings.IsProcessExcluded(const AProcessName: string): Boolean;
 var
   I: Integer;
-  Name: string;
+  Name, FullName: string;
 begin
   Name := LowerCase(ExtractFileName(AProcessName));
   for I := Low(AlwaysExcludedProcesses) to High(AlwaysExcludedProcesses) do
     if Name = AlwaysExcludedProcesses[I] then
       Exit(True);
+  FullName := LowerCase(AProcessName);
   FLock.Acquire;
   try
     for I := 0 to FExclusions.Count - 1 do
-      if WildcardMatch(FExclusions[I], Name) or
-         WildcardMatch(FExclusions[I], LowerCase(AProcessName)) then
+      if WildcardMatchLower(FExclusions[I], Name) or
+         WildcardMatchLower(FExclusions[I], FullName) then
         Exit(True);
     Result := False;
   finally
@@ -1802,13 +1778,19 @@ begin
 end;
 
 procedure TSettings.AddExclusion(const APattern: string);
+var
+  Lower: string;
 begin
   if APattern = '' then
     Exit;
+  Lower := LowerCase(APattern);
   FLock.Acquire;
   try
-    if FExclusions.IndexOf(LowerCase(APattern)) < 0 then
-      FExclusions.Add(LowerCase(APattern));
+    if FExclusions.IndexOf(Lower) < 0 then
+    begin
+      FExclusions.Add(Lower);
+      BumpConfigStamp;
+    end;
   finally
     FLock.Release;
   end;
@@ -1819,6 +1801,7 @@ begin
   FLock.Acquire;
   try
     FExclusions.Clear;
+    BumpConfigStamp;
   finally
     FLock.Release;
   end;
@@ -1839,8 +1822,8 @@ begin
     Result.SoundOnSwitch := FSoundOnSwitch;
     Result.HeuristicMode := FHeuristicMode;
     for Rule in FApplicationRules do
-      if WildcardMatch(Rule.Pattern, Name) or
-         WildcardMatch(Rule.Pattern, FullName) then
+      if WildcardMatchLower(Rule.Pattern, Name) or
+         WildcardMatchLower(Rule.Pattern, FullName) then
       begin
         if Rule.HasAutoSwitch then
           Result.AutoSwitchEnabled := Rule.AutoSwitchEnabled;
@@ -1884,6 +1867,7 @@ begin
     Rule := FindOrAddRuleUnlocked(Pattern);
     Rule.HasAutoSwitch := True;
     Rule.AutoSwitchEnabled := AEnabled;
+    BumpConfigStamp;
   finally
     FLock.Release;
   end;
@@ -1907,6 +1891,7 @@ begin
     Rule.SoundOnSwitch := ASwitchSound;
     Rule.HasHeuristicMode := AOverrideMode;
     Rule.HeuristicMode := AMode;
+    BumpConfigStamp;
   finally
     FLock.Release;
   end;
@@ -1929,14 +1914,21 @@ end;
 procedure TSettings.RemoveExclusion(const APattern: string);
 var
   I: Integer;
+  Removed: Boolean;
 begin
   if APattern = '' then
     Exit;
+  Removed := False;
   FLock.Acquire;
   try
     for I := FExclusions.Count - 1 downto 0 do
       if SameText(FExclusions[I], APattern) then
+      begin
         FExclusions.Delete(I);
+        Removed := True;
+      end;
+    if Removed then
+      BumpConfigStamp;
   finally
     FLock.Release;
   end;
@@ -2012,31 +2004,23 @@ begin
       if (BaseName <> '') and (BaseName <> Pattern) then
         for I := FApplicationRules.Count - 1 downto 0 do
           if SameText(FApplicationRules[I].Pattern, BaseName) then
+          begin
             FApplicationRules.Delete(I);
+            Removed := True;
+          end;
     end;
+    if Removed then
+      BumpConfigStamp;
   finally
     FLock.Release;
   end;
 end;
 
 function TSettings.LearningCount(const AWord, AProcess: string): Integer;
-var
-  Key, ProcessKey: string;
-  Entry: TLearningEntry;
-  Dict: TDictionary<string, TLearningEntry>;
 begin
   FLock.Acquire;
   try
-    Result := 0;
-    Key := NormalizeAnalyzedWord(AWord);
-    if Key = '' then
-      Exit;
-    ProcessKey := LowerCase(ExtractFileName(AProcess));
-    if (ProcessKey <> '') and FAppLearning.TryGetValue(ProcessKey, Dict) and
-       Dict.TryGetValue(Key, Entry) then
-      Exit(Entry.Reject);
-    if FLearning.TryGetValue(Key, Entry) then
-      Result := Entry.Reject;
+    Result := FLearningStore.LearningCount(AWord, AProcess);
   finally
     FLock.Release;
   end;
@@ -2046,186 +2030,59 @@ function TSettings.LearningEntryCount: Integer;
 begin
   FLock.Acquire;
   try
-    Result := FLearning.Count;
+    Result := FLearningStore.EntryCount;
   finally
     FLock.Release;
   end;
 end;
 
-function TSettings.LookupLearning(const AWord, AProcess: string;
-  out AEntry: TLearningEntry): Boolean;
-var
-  Key, ProcessKey: string;
-  AppDict: TDictionary<string, TLearningEntry>;
+function TSettings.LookupLearningDecision(const AWord,
+  AProcess: string): TLearningDecision;
 begin
-  Result := False;
-  Key := NormalizeAnalyzedWord(AWord);
-  if Key = '' then
-    Exit;
-  ProcessKey := LowerCase(ExtractFileName(AProcess));
-  if ProcessKey <> '' then
-  begin
-    // The application entry wins. "*" is an explicit choice for every
-    // application that has no entry of its own. The legacy table is not
-    // consulted while a process name is known.
-    if FAppLearning.TryGetValue(ProcessKey, AppDict) then
-      Result := FindPromoted(AppDict, Key, AEntry);
-    if Result then
-      Exit;
-    if (ProcessKey <> AllApplicationsLearning) and
-       FAppLearning.TryGetValue(AllApplicationsLearning, AppDict) then
-      Result := FindPromoted(AppDict, Key, AEntry);
-    Exit;
+  FLock.Acquire;
+  try
+    Result := FLearningStore.LookupDecision(AWord, AProcess);
+  finally
+    FLock.Release;
   end;
-  Result := FindPromoted(FLearning, Key, AEntry);
 end;
 
 function TSettings.IsNeverSwitchWord(const AWord, AProcess: string): Boolean;
-var
-  Entry: TLearningEntry;
 begin
-  FLock.Acquire;
-  try
-    Result := LookupLearning(AWord, AProcess, Entry) and LearningBlocksSwitch(Entry);
-  finally
-    FLock.Release;
-  end;
+  Result := LookupLearningDecision(AWord, AProcess) = ldNeverSwitch;
 end;
 
 function TSettings.IsPreferSwitchWord(const AWord, AProcess: string): Boolean;
-var
-  Entry: TLearningEntry;
 begin
-  FLock.Acquire;
-  try
-    Result := LookupLearning(AWord, AProcess, Entry) and LearningForcesSwitch(Entry);
-  finally
-    FLock.Release;
-  end;
+  Result := LookupLearningDecision(AWord, AProcess) = ldPreferSwitch;
 end;
 
 function TSettings.ObserveLearning(const AWord: string;
   AAction: TLearningAction; const AProcess: string): Boolean;
-var
-  Key, ProcessKey: string;
-  Entry, Updated: TLearningEntry;
-  Dict: TDictionary<string, TLearningEntry>;
-  Exists: Boolean;
 begin
-  Result := False;
-  Key := NormalizeAnalyzedWord(AWord);
-  if Key = '' then
-    Exit;
   FLock.Acquire;
   try
-    ProcessKey := LowerCase(ExtractFileName(AProcess));
-    if ProcessKey = '' then
-      Dict := FLearning
-    else if not FAppLearning.TryGetValue(ProcessKey, Dict) then
-      Dict := nil;
-    Exists := (Dict <> nil) and Dict.TryGetValue(Key, Entry);
-    if not Exists then
-      Entry := Default(TLearningEntry);
-    Updated := ApplyLearningAction(Entry, AAction);
-    if (Updated.Reject = Entry.Reject) and (Updated.Prefer = Entry.Prefer) then
-    begin
-      // The score is already at the cap. Keep the entry recent in memory
-      // without rewriting the file: the stamp is not stored.
-      if Exists and (AAction <> laAccept) then
-      begin
-        Inc(FLearningStamp);
-        Entry.Stamp := FLearningStamp;
-        Dict.AddOrSetValue(Key, Entry);
-        InvalidateLearningIndex(Dict);
-      end;
-      Exit;
-    end;
-    if (Updated.Reject = 0) and (Updated.Prefer = 0) then
-    begin
-      if Exists then
-      begin
-        Dict.Remove(Key);
-        InvalidateLearningIndex(Dict);
-        if (ProcessKey <> '') and (Dict.Count = 0) then
-          FAppLearning.Remove(ProcessKey);
-        Result := True;
-      end;
-      Exit;
-    end;
-    if Dict = nil then
-      Dict := AppDictionary(AProcess, True);
-    Inc(FLearningStamp);
-    Updated.Stamp := FLearningStamp;
-    Dict.AddOrSetValue(Key, Updated);
-    InvalidateLearningIndex(Dict);
-    BoundDictionary(Dict);
-    Result := True;
+    Result := FLearningStore.Observe(AWord, AAction, AProcess);
   finally
     FLock.Release;
   end;
 end;
 
 function TSettings.ListLearning: TArray<TLearningView>;
-var
-  Items: TList<TLearningView>;
-  Pair: TPair<string, TLearningEntry>;
-  AppPair: TPair<string, TDictionary<string, TLearningEntry>>;
-
-  procedure AddPair(const AProcess: string;
-    const APair: TPair<string, TLearningEntry>);
-  var
-    View: TLearningView;
-  begin
-    if (APair.Value.Reject <= 0) and (APair.Value.Prefer <= 0) then
-      Exit;
-    View.Process := AProcess;
-    View.Word := APair.Key;
-    View.Reject := APair.Value.Reject;
-    View.Prefer := APair.Value.Prefer;
-    View.Blocks := LearningBlocksSwitch(APair.Value);
-    View.Forces := LearningForcesSwitch(APair.Value);
-    Items.Add(View);
-  end;
-
 begin
-  Items := TList<TLearningView>.Create;
   FLock.Acquire;
   try
-    for Pair in FLearning do
-      AddPair('', Pair);
-    for AppPair in FAppLearning do
-      for Pair in AppPair.Value do
-        AddPair(AppPair.Key, Pair);
-    Result := Items.ToArray;
+    Result := FLearningStore.ListAll;
   finally
     FLock.Release;
-    Items.Free;
   end;
 end;
 
 procedure TSettings.ForgetLearning(const AProcess, AWord: string);
-var
-  Key, ProcessKey: string;
-  Dict: TDictionary<string, TLearningEntry>;
 begin
-  Key := NormalizeAnalyzedWord(AWord);
-  if Key = '' then
-    Exit;
   FLock.Acquire;
   try
-    ProcessKey := LowerCase(ExtractFileName(AProcess));
-    if ProcessKey = '' then
-    begin
-      FLearning.Remove(Key);
-      InvalidateLearningIndex(FLearning);
-    end
-    else if FAppLearning.TryGetValue(ProcessKey, Dict) then
-    begin
-      Dict.Remove(Key);
-      InvalidateLearningIndex(Dict);
-      if Dict.Count = 0 then
-        FAppLearning.Remove(ProcessKey);
-    end;
+    FLearningStore.Forget(AProcess, AWord);
   finally
     FLock.Release;
   end;
@@ -2249,10 +2106,7 @@ procedure TSettings.ResetLearning;
 begin
   FLock.Acquire;
   try
-    FLearning.Clear;
-    FAppLearning.Clear;
-    FLearningStemIndex.Clear;
-    FLearningFamilyIndex.Clear;
+    FLearningStore.Clear;
   finally
     FLock.Release;
   end;

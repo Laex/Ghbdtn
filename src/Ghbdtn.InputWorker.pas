@@ -772,6 +772,8 @@ begin
 end;
 
 procedure TInputWorker.ExecuteWork(const AItem: TInputWorkItem);
+var
+  TargetLang: TLangKind;
 begin
   case AItem.Kind of
     iwReplaceWord:
@@ -781,8 +783,22 @@ begin
     iwReplaceBeforeCaret:
       ExecuteReplaceBeforeCaret(AItem);
     iwSwitchLayout:
-      if IsTargetWindowValid(AItem.TargetWindow) then
-        SwitchTargetLayout(AItem.TargetLang, AItem.PlaySwitchSound);
+      begin
+        if AItem.ActivateTarget then
+          ActivateTargetWindow(AItem.TargetWindow);
+        if not IsTargetWindowValid(AItem.TargetWindow) then
+          Exit;
+        TargetLang := AItem.TargetLang;
+        if AItem.ActivateTarget then
+        begin
+          // The tray may have had a different layout from the target.
+          if GetForegroundLangKind = lkRU then
+            TargetLang := lkEN
+          else
+            TargetLang := lkRU;
+        end;
+        SwitchTargetLayout(TargetLang, AItem.PlaySwitchSound);
+      end;
     iwPersistSettings:
       begin
         if AItem.LearningWord = '' then

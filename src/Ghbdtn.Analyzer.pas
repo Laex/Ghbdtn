@@ -320,17 +320,12 @@ begin
     Result := S;
 end;
 
-{ Normalizes a word for the learning table. Plain English words have outer
-  punctuation stripped ("\"Example,\"" -> "example"), while Russian words typed
-  on the English layout keep edge keys that are Russian letters (";bznm",
-  "'nj", ",sk") so they do not collide with truncated keys. }
-function NormalizeAnalyzedWord(const AWord: string): string;
+function NormalizeAnalyzedWordWithClean(const AWord, ALowerClean: string): string;
 var
   HasCyrillic, HasLatin: Boolean;
   I, KeptStart, KeptStop: Integer;
-  Clean, Core, Kept: string;
+  Core, Kept: string;
 begin
-  Clean := CleanWordString(AWord).ToLower;
   HasCyrillic := False;
   HasLatin := False;
   for I := 1 to Length(AWord) do
@@ -339,21 +334,30 @@ begin
     else if IsLatinLetter(AWord[I]) then
       HasLatin := True;
   if (not HasCyrillic) and HasLatin and
-     ((Clean = '') or (WordCost(Clean, lkEN) < 0)) then
+     ((ALowerClean = '') or (WordCost(ALowerClean, lkEN) < 0)) then
   begin
     Core := TrimToReading(AWord, lkEN).ToLower;
-    if (Core <> '') and (Core <> Clean) then
+    if (Core <> '') and (Core <> ALowerClean) then
     begin
       ReadAsRussianKeepingEdges(Core, KeptStart, KeptStop);
       Kept := Copy(Core, KeptStart, KeptStop - KeptStart + 1);
-      if (Kept <> '') and (Kept <> Clean) then
+      if (Kept <> '') and (Kept <> ALowerClean) then
         Exit(Kept);
     end;
   end;
-  if Clean <> '' then
-    Result := Clean
+  if ALowerClean <> '' then
+    Result := ALowerClean
   else
     Result := AWord.ToLower;
+end;
+
+{ Normalizes a word for the learning table. Plain English words have outer
+  punctuation stripped ("\"Example,\"" -> "example"), while Russian words typed
+  on the English layout keep edge keys that are Russian letters (";bznm",
+  "'nj", ",sk") so they do not collide with truncated keys. }
+function NormalizeAnalyzedWord(const AWord: string): string;
+begin
+  Result := NormalizeAnalyzedWordWithClean(AWord, CleanWordString(AWord).ToLower);
 end;
 
 function IsCodeFenceKeys(const AText: string): Boolean;
@@ -515,16 +519,16 @@ end;
   in when the whole word then reads as a word of that language; otherwise the
   mixed word stays protected. A Russian tail needs a Latin letter: "слово,"
   ends in a mark, not in the key of "б". }
-function TryMixedLayoutWord(const AWord: string; out AFixed: string;
-  out ALang: TLangKind): Boolean;
+function TryMixedLayoutCore(const AWord: string; out AFixed: string;
+  out ALang: TLangKind; out AReading: TReading): Boolean;
 var
   Split, I, Plausible: Integer;
   HasLatin: Boolean;
-  Reading: TReading;
 begin
   Result := False;
   AFixed := '';
   ALang := lkUnknown;
+  AReading := Default(TReading);
   if Length(AWord) < 4 then
     Exit;
   Split := 1;
@@ -562,17 +566,70 @@ begin
     AFixed := Copy(AWord, 1, Split - 1) + ConvertString(Copy(AWord, Split, MaxInt), lkRU);
   if ALang = lkRU then
   begin
-    Reading := ReadAsRussian(AFixed.ToLower);
+    AReading := ReadAsRussian(AFixed.ToLower);
     Plausible := PlausibleRussianLetterCost;
   end
   else
   begin
-    Reading := ReadAsEnglish(AFixed.ToLower);
+    AReading := ReadAsEnglish(AFixed.ToLower);
     Plausible := PlausibleEnglishLetterCost;
   end;
-  Result := Reading.Valid and (Reading.Listed or
+  Result := AReading.Valid and (AReading.Listed or
     (HasVowel(AFixed.ToLower, ALang) and
-     (Reading.PlainCost <= Plausible * (Length(AFixed) + 1))));
+     (AReading.PlainCost <= Plausible * (Length(AFixed) + 1))));
+end;
+
+function TryMixedLayoutWord(const AWord: string; out AFixed: string;
+  out ALang: TLangKind): Boolean;
+const
+  TrailingMarkPenalty = 40;
+var
+  StartIdx, EndIdx: Integer;
+  Core, FixedCore: string;
+  WholeReading, TrimReading: TReading;
+  TrimLang: TLangKind;
+begin
+  if TryMixedLayoutCore(AWord, AFixed, ALang, WholeReading) then
+  begin
+    // A trailing English punctuation key (",", ".", ";", ":", "'", "\"") on
+    // a Russian mixed-layout word is punctuation rather than a Russian letter
+    // when the shorter stem is a listed word or clearly cheaper ("Сбjhrf," ->
+    // "Сборка,", not "Сборкаб").
+    if (ALang = lkRU) and (not WholeReading.Listed) and
+       (Length(AWord) >= 5) and
+       CharInSet(AWord[Length(AWord)], [',', '.', ';', ':', '''', '"']) and
+       TryMixedLayoutCore(Copy(AWord, 1, Length(AWord) - 1), FixedCore,
+         TrimLang, TrimReading) and
+       (TrimLang = lkRU) and
+       (TrimReading.Listed or
+        (TrimReading.Cost + TrailingMarkPenalty < WholeReading.Cost)) then
+      AFixed := FixedCore + AWord[Length(AWord)];
+    Exit(True);
+  end;
+  Result := False;
+  AFixed := '';
+  ALang := lkUnknown;
+  if Length(AWord) < 5 then
+    Exit;
+  StartIdx := 1;
+  EndIdx := Length(AWord);
+  while (StartIdx <= EndIdx) and
+        ((AWord[StartIdx] = #$00AB) or
+         CharInSet(AWord[StartIdx], ['(', '[', '{', '"', ''''])) do
+    Inc(StartIdx);
+  while (EndIdx >= StartIdx) and
+        ((AWord[EndIdx] = #$00BB) or
+         CharInSet(AWord[EndIdx], [')', ']', '}', '!', '?', '"', '''', ';', ':', ',', '.'])) do
+    Dec(EndIdx);
+  if ((StartIdx = 1) and (EndIdx = Length(AWord))) or
+     (EndIdx - StartIdx + 1 < 4) then
+    Exit;
+  Core := Copy(AWord, StartIdx, EndIdx - StartIdx + 1);
+  if not TryMixedLayoutCore(Core, FixedCore, ALang, TrimReading) then
+    Exit;
+  AFixed := Copy(AWord, 1, StartIdx - 1) + FixedCore +
+    Copy(AWord, EndIdx + 1, MaxInt);
+  Result := True;
 end;
 
 { A word of the frequency list whose other layout has no vowel is not a word
@@ -609,6 +666,7 @@ end;
 function TryGluedExtension(const AWord: string; out AFixed: string): Boolean;
 var
   I, Len, ExtLen: Integer;
+  HasDotKey: Boolean;
   Stem, Tail: string;
 begin
   Result := False;
@@ -616,18 +674,30 @@ begin
   Len := Length(AWord);
   if Len < 6 then
     Exit;
+  // Fast reject when no 'ю' (the period key on RU layout) can begin a 2..4
+  // character extension at the end of AWord.
+  HasDotKey := False;
+  for ExtLen := 2 to 4 do
+    if (Len - ExtLen - 1 >= 3) and (AWord[Len - ExtLen] = 'ю') then
+    begin
+      HasDotKey := True;
+      Break;
+    end;
+  if not HasDotKey then
+    Exit;
   for I := 1 to Len do
     if not (IsCyrillicLetter(AWord[I]) or CharInSet(AWord[I], ['0'..'9'])) then
       Exit;
-  if ReadAsRussian(AWord.ToLower).Listed then
+  if WordCost(AWord.ToLower, lkRU) >= 0 then
     Exit;
   for ExtLen := 2 to 4 do
   begin
     if Len - ExtLen - 1 < 3 then
       Break;
+    if AWord[Len - ExtLen] <> 'ю' then
+      Continue;
     Tail := Copy(AWord, Len - ExtLen, ExtLen + 1);
-    if (Tail[1] <> 'ю') or
-       not IsDottedExtension(ConvertString(Tail, lkRU).ToLower) then
+    if not IsDottedExtension(ConvertString(Tail, lkRU).ToLower) then
       Continue;
     Stem := Copy(AWord, 1, Len - ExtLen - 1);
     // Stem itself must be Cyrillic letters.
@@ -637,7 +707,7 @@ begin
         Stem := '';
         Break;
       end;
-    if (Stem <> '') and ReadAsRussian(Stem.ToLower).Listed then
+    if (Stem <> '') and (WordCost(Stem.ToLower, lkRU) >= 0) then
     begin
       AFixed := Stem + ConvertString(Tail, lkRU);
       Exit(True);
@@ -670,7 +740,19 @@ var
   TermText: string;
   MixedText: string;
   MixedLang: TLangKind;
+  Verbose: Boolean;
   Head: string;
+
+  procedure EmitTrace(const ADetail: string);
+  begin
+    if not Verbose then
+      Exit;
+    if Head = '' then
+      Head := 'word=' + QuoteTrace(LowerWord) + ' layout=' + LayoutToken(ACurrentLang) +
+        ' mode=' + ModeToken(AMode);
+    TraceHeuristic(Head + ADetail);
+  end;
+
 begin
   Result.NeedsSwitch := False;
   Result.TargetLang := lkUnknown;
@@ -678,19 +760,19 @@ begin
   Result.Mark := dmNone;
   KeptStart := 1;
   KeptStop := MaxInt;
+  Verbose := EffectiveDiagnosticsLevel >= dlVerbose;
+  Head := '';
 
   CleanW := CleanWordString(AWord);
   if CleanW = '' then
     CleanW := AWord;
   LowerWord := CleanW.ToLower;
-  LearnKey := NormalizeAnalyzedWord(AWord);
-  Head := 'word=' + QuoteTrace(LowerWord) + ' layout=' + LayoutToken(ACurrentLang) +
-    ' mode=' + ModeToken(AMode);
+  LearnKey := NormalizeAnalyzedWordWithClean(AWord, LowerWord);
   if Assigned(ANeverSwitch) and
      (ANeverSwitch(LearnKey) or ((LearnKey <> LowerWord) and ANeverSwitch(LowerWord))) then
   begin
     Result.Mark := dmLearning;
-    TraceHeuristic(Head + ' reason=never_switch switch=0');
+    EmitTrace(' reason=never_switch switch=0');
     Exit;
   end;
   if TryMixedLayoutWord(AWord, MixedText, MixedLang) then
@@ -698,8 +780,9 @@ begin
     Result.NeedsSwitch := True;
     Result.TargetLang := MixedLang;
     Result.ConvertedText := MixedText;
-    TraceHeuristic(Head + ' reason=mixed_layout switch=1 target=' +
-      LayoutToken(MixedLang) + ' converted=' + QuoteTrace(MixedText.ToLower));
+    if Verbose then
+      EmitTrace(' reason=mixed_layout switch=1 target=' +
+        LayoutToken(MixedLang) + ' converted=' + QuoteTrace(MixedText.ToLower));
     Exit;
   end;
   if (ACurrentLang <> lkEN) and IsCodeFenceKeys(AWord) then
@@ -707,19 +790,22 @@ begin
     Result.NeedsSwitch := True;
     Result.TargetLang := lkEN;
     Result.ConvertedText := ConvertString(AWord, lkRU);
-    TraceHeuristic(Head + ' reason=code_fence switch=1 target=EN');
+    EmitTrace(' reason=code_fence switch=1 target=EN');
     Exit;
   end;
   // Check dotted and glued file extensions (including digit extensions such
-  // as ".mp3" / "юмз3" and "песняюмз3") before IsProtectedToken rejects digits.
-  if (ACurrentLang <> lkEN) and IsDottedExtension(ConvertString(CleanW, lkRU).ToLower) then
+  // as ".mp3" / "юьз3" and "песняюьз3") before IsProtectedToken rejects digits.
+  if (ACurrentLang <> lkEN) and (Length(CleanW) >= 3) and
+     ((CleanW[1] = 'ю') or (CleanW[1] = 'Ю')) and
+     IsDottedExtension(ConvertString(CleanW, lkRU).ToLower) then
   begin
     Result.Mark := dmDictionary;
     Result.NeedsSwitch := True;
     Result.TargetLang := lkEN;
     Result.ConvertedText := ConvertString(AWord, lkRU);
-    TraceHeuristic(Head + ' reason=file_extension switch=1 target=EN converted=' +
-      QuoteTrace(Result.ConvertedText.ToLower));
+    if Verbose then
+      EmitTrace(' reason=file_extension switch=1 target=EN converted=' +
+        QuoteTrace(Result.ConvertedText.ToLower));
     Exit;
   end;
   if (ACurrentLang <> lkEN) and TryGluedExtension(CleanW, MixedText) then
@@ -728,8 +814,9 @@ begin
     Result.NeedsSwitch := True;
     Result.TargetLang := lkRU;
     Result.ConvertedText := MixedText;
-    TraceHeuristic(Head + ' reason=glued_extension switch=1 target=RU converted=' +
-      QuoteTrace(MixedText.ToLower));
+    if Verbose then
+      EmitTrace(' reason=glued_extension switch=1 target=RU converted=' +
+        QuoteTrace(MixedText.ToLower));
     Exit;
   end;
   // ":BPYM" is "ЖИЗНЬ" and "<SK" is "БЫЛ": the capital was stripped before
@@ -743,7 +830,7 @@ begin
       not (IsShortAbbreviation(CleanW) and HasShiftedLetterKey(AWord))) then
   begin
     Result.Mark := dmLeave;
-    TraceHeuristic(Head + ' reason=protected switch=0');
+    EmitTrace(' reason=protected switch=0');
     Exit;
   end;
   SourceLayout := TypedLayout(AWord, ACurrentLang);
@@ -768,9 +855,10 @@ begin
       Result.TargetLang := lkRU
     else
       Result.TargetLang := lkEN;
-    TraceHeuristic(Head + ' reason=learned_prefer switch=1 target=' +
-      LayoutToken(Result.TargetLang) + ' converted=' +
-      QuoteTrace(Result.ConvertedText.ToLower));
+    if Verbose then
+      EmitTrace(' reason=learned_prefer switch=1 target=' +
+        LayoutToken(Result.TargetLang) + ' converted=' +
+        QuoteTrace(Result.ConvertedText.ToLower));
     Exit;
   end;
   // A one- or two-letter Russian function word ("и", "не", "на") is too short
@@ -784,25 +872,25 @@ begin
   if (Length(ShortWord) <= 2) and (ACurrentLang <> lkRU) and
      IsRussianFunctionWord(ConvertString(ShortWord, lkEN).ToLower) then
   begin
-    if (AManual and (APhrase.Untracked or PhraseEndsWith(APhrase, lkRU))) or
-       ((not AManual) and (APhrase.Untracked or PhraseEndsWith(APhrase, lkRU))) then
+    if APhrase.Untracked or PhraseEndsWith(APhrase, lkRU) then
     begin
       Result.Mark := dmDictionary;
       Result.NeedsSwitch := True;
       Result.TargetLang := lkRU;
       Result.ConvertedText := ConvertString(AWord, lkEN);
-      TraceHeuristic(Head + ' reason=short_layout switch=1 target=RU converted=' +
-        QuoteTrace(Result.ConvertedText.ToLower));
+      if Verbose then
+        EmitTrace(' reason=short_layout switch=1 target=RU converted=' +
+          QuoteTrace(Result.ConvertedText.ToLower));
     end
     else
-      TraceHeuristic(Head + ' reason=short_needs_context switch=0');
+      EmitTrace(' reason=short_needs_context switch=0');
     Exit;
   end;
   ReadCased := TrimToReading(AWord, SourceLayout);
   ReadText := ReadCased.ToLower;
   if Length(ReadText) < 2 then
   begin
-    TraceHeuristic(Head + ' reason=too_short switch=0');
+    EmitTrace(' reason=too_short switch=0');
     Exit;
   end;
   // "вум" is "dev" typed on the Russian layout, and "ctrl" typed as it is
@@ -813,7 +901,7 @@ begin
   else
     TermText := ReadText;
   if IsTechnicalTerm(TermText) and
-     not ReadAsRussian(ConvertString(TermText, lkEN)).Listed then
+     (WordCost(ConvertString(TermText, lkEN), lkRU) < 0) then
   begin
     if SourceLayout = lkRU then
     begin
@@ -821,18 +909,18 @@ begin
       Result.NeedsSwitch := True;
       Result.TargetLang := lkEN;
       Result.ConvertedText := ConvertString(AWord, lkRU);
-      TraceHeuristic(Head + ' reason=technical_term switch=1 target=EN converted=' +
-        QuoteTrace(Result.ConvertedText.ToLower));
+      if Verbose then
+        EmitTrace(' reason=technical_term switch=1 target=EN converted=' +
+          QuoteTrace(Result.ConvertedText.ToLower));
     end
     else
     begin
       Result.Mark := dmLeave;
-      TraceHeuristic(Head + ' reason=technical_term switch=0');
+      EmitTrace(' reason=technical_term switch=0');
     end;
     Exit;
   end;
 
-  Converted := ConvertString(AWord, SourceLayout);
   OtherText := ConvertString(ReadText, SourceLayout).ToLower;
   if SourceLayout = lkEN then
   begin
@@ -863,13 +951,14 @@ begin
     begin
       Result.NeedsSwitch := True;
       Result.TargetLang := lkRU;
-      Result.ConvertedText := Converted;
+      Result.ConvertedText := ConvertString(AWord, SourceLayout);
       Result.Mark := dmDictionary;
-      TraceHeuristic(Head + ' reason=letter_keys switch=1 target=RU converted=' +
-        QuoteTrace(Result.ConvertedText.ToLower));
+      if Verbose then
+        EmitTrace(' reason=letter_keys switch=1 target=RU converted=' +
+          QuoteTrace(Result.ConvertedText.ToLower));
     end
     else
-      TraceHeuristic(Head + ' reason=no_reading switch=0');
+      EmitTrace(' reason=no_reading switch=0');
     Exit;
   end;
   // A word of the other layout needs a vowel; without one the converted text
@@ -878,7 +967,7 @@ begin
   if (Length(Other.Core) >= 3) and not HasVowel(Other.Core, OtherLayout) and
      not ((OtherLayout = lkRU) and Other.Listed) then
   begin
-    TraceHeuristic(Head + ' reason=no_vowel switch=0');
+    EmitTrace(' reason=no_vowel switch=0');
     Exit;
   end;
   // The text switched to must read as a word of its language by itself, not
@@ -892,7 +981,7 @@ begin
       Plausible := PlausibleEnglishLetterCost;
     if Other.PlainCost > Plausible * (Length(Other.Core) + 1) then
     begin
-      TraceHeuristic(Head + ' reason=implausible switch=0');
+      EmitTrace(' reason=implausible switch=0');
       Exit;
     end;
   end;
@@ -909,6 +998,7 @@ begin
   end;
   if Delta >= Margin then
   begin
+    Converted := ConvertString(AWord, SourceLayout);
     Result.NeedsSwitch := True;
     Result.TargetLang := OtherLayout;
     Result.ConvertedText := Converted;
@@ -929,15 +1019,16 @@ begin
     if Other.Listed then
       Result.Mark := dmDictionary;
   end;
-  TraceHeuristic(Head + ' reason=score typed=' + LayoutToken(SourceLayout) +
-    ' other=' + QuoteTrace(OtherText) +
-    ' phrase=' + IntToStr(Bias) +
-    ' margin=' + IntToStr(Margin) +
-    ' delta=' + IntToStr(Delta) +
-    ' switch=' + IntToStr(Ord(Result.NeedsSwitch)) +
-    ' target=' + LayoutToken(Result.TargetLang) +
-    ReadingTrace(LayoutToken(SourceLayout), Typed) +
-    ReadingTrace(LayoutToken(OtherLayout), Other));
+  if Verbose then
+    EmitTrace(' reason=score typed=' + LayoutToken(SourceLayout) +
+      ' other=' + QuoteTrace(OtherText) +
+      ' phrase=' + IntToStr(Bias) +
+      ' margin=' + IntToStr(Margin) +
+      ' delta=' + IntToStr(Delta) +
+      ' switch=' + IntToStr(Ord(Result.NeedsSwitch)) +
+      ' target=' + LayoutToken(Result.TargetLang) +
+      ReadingTrace(LayoutToken(SourceLayout), Typed) +
+      ReadingTrace(LayoutToken(OtherLayout), Other));
 end;
 
 function AnalyzeWord(const AWord: string; ACurrentLang: TLangKind;
@@ -1139,10 +1230,13 @@ begin
     Result.TargetLang := OtherLayout;
     Result.ConvertedText := ConvertString(APrefix, ACurrentLang);
   end;
-  Head := 'prefix=' + QuoteTrace(Lower) + ' layout=' + LayoutToken(ACurrentLang) +
-    ' mode=' + ModeToken(AMode);
-  TraceHeuristic(Head + ' reason=early margin=' + IntToStr(Margin) +
-    ' delta=' + IntToStr(Delta) + ' switch=' + IntToStr(Ord(Result.NeedsSwitch)));
+  if EffectiveDiagnosticsLevel >= dlVerbose then
+  begin
+    Head := 'prefix=' + QuoteTrace(Lower) + ' layout=' + LayoutToken(ACurrentLang) +
+      ' mode=' + ModeToken(AMode);
+    TraceHeuristic(Head + ' reason=early margin=' + IntToStr(Margin) +
+      ' delta=' + IntToStr(Delta) + ' switch=' + IntToStr(Ord(Result.NeedsSwitch)));
+  end;
 end;
 
 function IsEnglishQuestionMarker(const AText: string): Boolean;
@@ -1302,7 +1396,9 @@ begin
   end;
 
   // Pass 1: resolve everything except ambiguous 1-2 letter English-layout
-  // Russian function words ("b", "vs", "d", "kb").
+  // Russian function words ("b", "vs", "d", "kb"), accumulating phrase
+  // context so borderline words follow the surrounding language.
+  Phrase := EmptyPhrase;
   for I := 0 to Count - 1 do
   begin
     if Tokens[I].IsSpace then
@@ -1323,7 +1419,7 @@ begin
       Continue;
     end;
     Analysis := AnalyzeWordCore(Token, Lang, AMode, ANeverSwitch,
-      APreferSwitch, EmptyPhrase, AManual);
+      APreferSwitch, Phrase, AManual);
     if Analysis.NeedsSwitch and (Analysis.ConvertedText <> '') then
     begin
       Tokens[I].Output := Analysis.ConvertedText;
@@ -1331,6 +1427,8 @@ begin
     end
     else
       Tokens[I].FinalLang := EffectiveTokenLang(Token, lkUnknown);
+    if Tokens[I].FinalLang <> lkUnknown then
+      RememberPhraseLanguage(Phrase, Tokens[I].FinalLang);
   end;
 
   // Pass 2: resolve short words using the nearest resolved neighbor language.

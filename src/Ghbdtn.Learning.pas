@@ -129,7 +129,10 @@ end;
 
 const
   RuSuffixSource: array of string = [
-    'ами', 'ями', 'ого', 'ему', 'ому', 'ыми', 'ими',
+    'ться', 'тся', 'ами', 'ями', 'ого', 'ему', 'ому', 'ыми', 'ими',
+    'ешь', 'ишь', 'ете', 'ите', 'ает', 'яет', 'ует', 'аем', 'яем', 'уем',
+    'ают', 'яют', 'уют', 'ить', 'ать', 'ять', 'еть', 'уть', 'ала', 'али',
+    'ила', 'или',
     'ах', 'ях', 'ов', 'ев', 'ий', 'ый', 'ой', 'ая', 'яя', 'ое', 'ее',
     'ую', 'юю', 'ые', 'ие', 'ам', 'ям', 'ом', 'ем',
     'а', 'я', 'ы', 'и', 'у', 'ю', 'е', 'о', 'ь'
@@ -154,27 +157,6 @@ begin
     if AWord[Offset + I] <> ASuffix[I] then
       Exit(False);
   Result := True;
-end;
-
-function FoldCyrillicYo(const ALower: string): string;
-var
-  I: Integer;
-  HasYo: Boolean;
-begin
-  HasYo := False;
-  for I := 1 to Length(ALower) do
-    if ALower[I] = 'ё' then
-    begin
-      HasYo := True;
-      Break;
-    end;
-  if not HasYo then
-    Exit(ALower);
-  Result := ALower;
-  UniqueString(Result);
-  for I := 1 to Length(Result) do
-    if Result[I] = 'ё' then
-      Result[I] := 'е';
 end;
 
 function IsCyrillicLearningWord(const AWord: string): Boolean;
@@ -216,7 +198,7 @@ var
 begin
   if IsCyrillicLearningWord(ALower) then
   begin
-    Folded := FoldCyrillicYo(ALower);
+    Folded := FoldYo(ALower);
     for I := 0 to High(GRuSuffixes) do
     begin
       Suffix := GRuSuffixes[I];
@@ -323,6 +305,14 @@ begin
   AddFamily(['человек', 'человека', 'люди', 'людей', 'людям', 'людьми']);
   AddFamily(['ребёнок', 'ребенок', 'ребёнка', 'ребенка', 'дети', 'детей',
     'детям']);
+  AddFamily(['хороший', 'хорошая', 'хорошее', 'хорошие', 'хорошо',
+    'лучше', 'лучший', 'лучшая', 'лучшее', 'лучшие']);
+  AddFamily(['плохой', 'плохая', 'плохое', 'плохие', 'плохо',
+    'хуже', 'худший', 'худшая', 'худшее', 'худшие']);
+  AddFamily(['брать', 'беру', 'берёт', 'берет', 'взять', 'возьму',
+    'возьмёт', 'возьмет', 'взял', 'взяла', 'взяли']);
+  AddFamily(['говорить', 'говорю', 'говорит', 'сказать', 'скажу',
+    'скажет', 'сказал', 'сказала', 'сказали']);
 end;
 
 initialization

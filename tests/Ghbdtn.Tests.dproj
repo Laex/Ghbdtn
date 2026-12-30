@@ -68,9 +68,12 @@
     <DCCReference Include="..\src\Ghbdtn.Typography.pas"/>
     <DCCReference Include="..\src\Ghbdtn.Analyzer.pas"/>
     <DCCReference Include="..\src\Ghbdtn.Buffer.pas"/>
+    <DCCReference Include="..\src\Ghbdtn.LineBuffer.pas"/>
+    <DCCReference Include="..\src\Ghbdtn.WindowContext.pas"/>
     <DCCReference Include="..\src\Ghbdtn.KeyState.pas"/>
     <DCCReference Include="..\src\Ghbdtn.Gestures.pas"/>
     <DCCReference Include="..\src\Ghbdtn.Learning.pas"/>
+    <DCCReference Include="..\src\Ghbdtn.LearningStore.pas"/>
     <DCCReference Include="..\src\Ghbdtn.Phrase.pas"/>
     <DCCReference Include="..\src\Ghbdtn.Hotkeys.pas"/>
     <DCCReference Include="..\src\Ghbdtn.Settings.pas"/>

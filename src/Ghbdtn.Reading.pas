@@ -80,10 +80,13 @@ const
   // Maximum punctuation keys trimmed per edge so pathological inputs like
   // ".....a....." cannot trigger cubic work.
   MaxEdgeTrim = 4;
+  // Quarter-bit penalty for joining two known words with a hyphen.
+  CompoundHyphenCost = 8;
 
 function ReadWord(const AWord: string; ALang: TLangKind): TReading;
 var
-  Listed: Integer;
+  Listed, DashPos, LeftCost, RightCost, CompoundCost: Integer;
+  Left, Right: string;
 begin
   Result.Valid := AWord <> '';
   Result.Core := AWord;
@@ -95,6 +98,39 @@ begin
     Result.Listed := True;
     if Listed < Result.Cost then
       Result.Cost := Listed;
+  end
+  else
+  begin
+    // Compound hyphenated words ("по-новому", "pull-request", "что-либо") are
+    // often absent as whole entries even when both parts are listed words.
+    DashPos := Pos('-', AWord);
+    if (DashPos > 1) and (DashPos < Length(AWord)) and
+       (Pos('-', AWord, DashPos + 1) = 0) then
+    begin
+      Left := Copy(AWord, 1, DashPos - 1);
+      Right := Copy(AWord, DashPos + 1, MaxInt);
+      if (Length(Left) >= 2) and (Length(Right) >= 2) then
+      begin
+        LeftCost := WordCost(Left, ALang);
+        RightCost := WordCost(Right, ALang);
+        if (LeftCost >= 0) and (RightCost >= 0) then
+        begin
+          CompoundCost := LeftCost + RightCost + CompoundHyphenCost;
+          Result.Listed := True;
+          if CompoundCost < Result.Cost then
+            Result.Cost := CompoundCost;
+        end
+        else if ALang = lkEN then
+        begin
+          // The English trigram table has no hyphen column, so splitting avoids
+          // penalizing valid hyphenated English compounds.
+          CompoundCost := LetterModelCost(Left, lkEN) +
+            LetterModelCost(Right, lkEN) + CompoundHyphenCost;
+          if CompoundCost < Result.Cost then
+            Result.Cost := CompoundCost;
+        end;
+      end;
+    end;
   end;
   Result.PlainCost := Result.Cost;
 end;
@@ -141,12 +177,14 @@ function ReadAsRussianKeepingEdges(const ATypedLower: string;
   out AStart, AStop: Integer): TReading;
 var
   Len, First, Last, Start, Stop, LeadCost, TrailCost: Integer;
+  FullRu: string;
   Candidate: TReading;
 begin
   Len := Length(ATypedLower);
   AStart := 1;
   AStop := Len;
-  Result := ReadAsRussian(ConvertString(ATypedLower, lkEN).ToLower);
+  FullRu := ConvertString(ATypedLower, lkEN).ToLower;
+  Result := ReadAsRussian(FullRu);
   First := 1;
   while (First <= Len) and (First <= MaxEdgeTrim) and
         IsRussianLetterKey(ATypedLower[First]) and
@@ -157,22 +195,25 @@ begin
         IsRussianLetterKey(ATypedLower[Last]) and
         ClosesWord(ATypedLower[Last]) do
     Dec(Last);
-  if First > Last then
+  if (First > Last) or ((First = 1) and (Last = Len)) then
     Exit;
   LeadCost := 0;
   for Start := 1 to First do
   begin
     if Start > 1 then
       Inc(LeadCost, RussianPunctuationCost(ATypedLower[Start - 1]));
+    if LeadCost >= Result.Cost then
+      Break;
     TrailCost := 0;
     for Stop := Len downto Last do
     begin
       if Stop < Len then
         Inc(TrailCost, RussianPunctuationCost(ATypedLower[Stop + 1]));
+      if LeadCost + TrailCost >= Result.Cost then
+        Break;
       if (Start = 1) and (Stop = Len) then
         Continue;
-      Candidate := ReadAsRussian(ConvertString(
-        Copy(ATypedLower, Start, Stop - Start + 1), lkEN).ToLower);
+      Candidate := ReadAsRussian(Copy(FullRu, Start, Stop - Start + 1));
       Inc(Candidate.Cost, LeadCost + TrailCost);
       if Candidate.Cost < Result.Cost then
       begin
@@ -258,12 +299,16 @@ begin
   begin
     if Start > 1 then
       Inc(LeadCost, PunctuationCost(ALower[Start - 1], True));
+    if Result.Valid and (LeadCost >= Result.Cost) then
+      Break;
     TrailCost := 0;
     for Stop := Len downto Last do
     begin
       if Stop < Len then
         Inc(TrailCost, PunctuationCost(ALower[Stop + 1], False));
       if Stop < Start then
+        Break;
+      if Result.Valid and (LeadCost + TrailCost >= Result.Cost) then
         Break;
       Candidate := ReadWord(Copy(ALower, Start, Stop - Start + 1), lkEN);
       Inc(Candidate.Cost, LeadCost + TrailCost);

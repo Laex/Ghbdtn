@@ -9,6 +9,7 @@ uses
   System.Classes,
   System.IOUtils,
   Vcl.Forms,
+  Vcl.Controls,
   Vcl.Menus,
   Vcl.ExtCtrls,
   Ghbdtn.Layout,
@@ -50,8 +51,12 @@ type
     FTrayLang: TLangKind;
     FTrayPaused: Boolean;
     FTrayCaps: Boolean;
+    FTrayDoubleClick: Boolean;
 
     procedure CreateComponents;
+    procedure TrayDblClick(Sender: TObject);
+    procedure TrayMouseUp(Sender: TObject; Button: TMouseButton;
+      Shift: TShiftState; X, Y: Integer);
     procedure CreateTrayMenu;
     function AddMenuItem(const ACaption: string; AOnClick: TNotifyEvent): TMenuItem;
     procedure AddCaseItem(const ACaption: string; AMode: TCaseMode);
@@ -154,6 +159,24 @@ begin
   FPopupMenu.OnPopup := PopupMenuPopup;
   FTrayIcon := TTrayIcon.Create(Self);
   FTrayIcon.PopupMenu := FPopupMenu;
+  FTrayIcon.OnDblClick := TrayDblClick;
+  FTrayIcon.OnMouseUp := TrayMouseUp;
+end;
+
+procedure TfrmApp.TrayDblClick(Sender: TObject);
+begin
+  // TTrayIcon reports all three buttons here. MouseUp identifies the button.
+  FTrayDoubleClick := True;
+end;
+
+procedure TfrmApp.TrayMouseUp(Sender: TObject; Button: TMouseButton;
+  Shift: TShiftState; X, Y: Integer);
+begin
+  if not FTrayDoubleClick then
+    Exit;
+  FTrayDoubleClick := False;
+  if (Button = mbLeft) and Assigned(HookManager) then
+    HookManager.ToggleTrayLayout;
 end;
 
 function TfrmApp.AddMenuItem(

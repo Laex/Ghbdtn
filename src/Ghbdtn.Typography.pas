@@ -49,6 +49,8 @@ implementation
 
 uses
   System.Character,
+  System.Generics.Collections,
+  System.Generics.Defaults,
   Ghbdtn.Heuristics,
   Ghbdtn.WordFreq;
 
@@ -57,17 +59,68 @@ const
   // two unrelated quotes than one pair.
   MaxQuoteSpan = 80;
   // Words that end in a period without ending a sentence.
-  Abbreviations =
-    ' т д е г ул им см рис напр руб коп стр тыс млн mr mrs ms dr etc vs ';
+  AbbreviationList: array[0..38] of string = (
+    'т', 'д', 'е', 'г', 'ул', 'им', 'см', 'рис', 'напр', 'руб', 'коп', 'стр',
+    'тыс', 'млн', 'млрд', 'пр', 'обл', 'кв', 'корп', 'гг', 'вв', 'ст', 'гл',
+    'табл', 'ср', 'прим', 'ред', 'изд', 'пер', 'проф', 'доц', 'акад',
+    'mr', 'mrs', 'ms', 'dr', 'etc', 'vs', 'fig'
+  );
   // Words that are written twice in a row on purpose.
-  DoubledWords =
-    ' что как ну да нет очень так вот пока тише бей ха ага that had very bye no yes ha ';
+  DoubledWordList: array[0..21] of string = (
+    'что', 'как', 'ну', 'да', 'нет', 'очень', 'так', 'вот', 'пока', 'тише',
+    'бей', 'ха', 'ага', 'that', 'had', 'very', 'bye', 'no', 'yes', 'ha',
+    'ой', 'эй'
+  );
 
-function ContainsCyrillic(const AText: string): Boolean;
+var
+  GAbbreviations: TArray<string>;
+  GDoubledWords: TArray<string>;
+
+function CompareOrdinal(const Left, Right: string): Integer;
+begin
+  Result := CompareStr(Left, Right);
+end;
+
+function BuildSortedWords(const ASource: array of string): TArray<string>;
 var
   I: Integer;
 begin
-  for I := 1 to Length(AText) do
+  SetLength(Result, Length(ASource));
+  for I := 0 to High(ASource) do
+    Result[I] := ASource[I];
+  TArray.Sort<string>(Result, TComparer<string>.Construct(CompareOrdinal));
+end;
+
+function ContainsSortedWord(const AWords: TArray<string>;
+  const AValue: string): Boolean;
+var
+  LowIdx, HighIdx, Mid, Cmp: Integer;
+begin
+  LowIdx := 0;
+  HighIdx := High(AWords);
+  while LowIdx <= HighIdx do
+  begin
+    Mid := (LowIdx + HighIdx) div 2;
+    Cmp := CompareStr(AWords[Mid], AValue);
+    if Cmp < 0 then
+      LowIdx := Mid + 1
+    else if Cmp > 0 then
+      HighIdx := Mid - 1
+    else
+      Exit(True);
+  end;
+  Result := False;
+end;
+
+function ContainsCyrillicRange(const AText: string; AStart, AEnd: Integer): Boolean;
+var
+  I: Integer;
+begin
+  if AStart < 1 then
+    AStart := 1;
+  if AEnd > Length(AText) then
+    AEnd := Length(AText);
+  for I := AStart to AEnd do
     if IsCyrillicLetter(AText[I]) then
       Exit(True);
   Result := False;
@@ -229,20 +282,21 @@ begin
     Exit;
   Found := '';
   Hits := 0;
+  Candidate := Lower;
+  UniqueString(Candidate);
   for I := 1 to Length(Lower) - 1 do
   begin
     if Lower[I] <> Lower[I + 1] then
     begin
-      Candidate := Lower;
       Candidate[I] := Lower[I + 1];
       Candidate[I + 1] := Lower[I];
       Consider(Candidate);
+      Candidate[I] := Lower[I];
+      Candidate[I + 1] := Lower[I + 1];
     end
     else
     begin
-      Candidate := Lower;
-      Delete(Candidate, I + 1, 1);
-      Consider(Candidate);
+      Consider(Copy(Lower, 1, I) + Copy(Lower, I + 2, MaxInt));
     end;
     if Hits > 1 then
       Exit;
@@ -311,7 +365,7 @@ begin
   if (J > 0) and (ALine[J] = '.') then
     Exit;
   Prev := Copy(ALine, J + 1, WordEnd - J).ToLower;
-  Result := (Length(Prev) >= 2) and (Pos(' ' + Prev + ' ', Abbreviations) = 0);
+  Result := (Length(Prev) >= 2) and not ContainsSortedWord(GAbbreviations, Prev);
 end;
 
 function TryFixLineTail(const ALine: string; ADelimiter: Char;
@@ -395,11 +449,14 @@ begin
          ((O = 1) or CharInSet(ALine[O - 1], [' ', #9, '(', '['])) and
          (ALine[O + 1] > ' ') and (ALine[E - 1] > ' ') then
       begin
-        Quoted := Copy(ALine, O + 1, E - O - 1);
         // Guillemets belong to Russian prose, not English text or shell commands
         // such as `git commit -m "fix"`.
-        if ContainsCyrillic(Quoted) or ContainsCyrillic(Copy(ALine, 1, O - 1)) then
+        if ContainsCyrillicRange(ALine, O + 1, E - 1) or
+           ContainsCyrillicRange(ALine, 1, O - 1) then
+        begin
+          Quoted := Copy(ALine, O + 1, E - O - 1);
           Exit(Done(N - O + 1, #$00AB + Quoted + #$00BB + Trail));
+        end;
       end;
     end;
   end;
@@ -413,7 +470,7 @@ begin
       Dec(I);
     Prev := Copy(ALine, I + 1, TokStart - 2 - I);
     if (Prev.ToLower = Token.ToLower) and
-       (Pos(' ' + Token.ToLower + ' ', DoubledWords) = 0) then
+       not ContainsSortedWord(GDoubledWords, Token.ToLower) then
       Exit(Done(Length(Token) + 1, ''));
   end;
 
@@ -498,7 +555,7 @@ begin
         Dec(WordStart);
       PrevWord := Copy(Result, WordStart + 1, I - 1 - WordStart).ToLower;
       if (Length(PrevWord) >= 2) and
-         (Pos(' ' + PrevWord + ' ', Abbreviations) = 0) then
+         not ContainsSortedWord(GAbbreviations, PrevWord) then
         SentenceStart := True;
     end;
     Inc(I);
@@ -531,5 +588,9 @@ begin
     Inc(I);
   end;
 end;
+
+initialization
+  GAbbreviations := BuildSortedWords(AbbreviationList);
+  GDoubledWords := BuildSortedWords(DoubledWordList);
 
 end.

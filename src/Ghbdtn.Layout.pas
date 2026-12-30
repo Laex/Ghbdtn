@@ -79,6 +79,17 @@ const
     $5A, $58, $43, $56, $42, $4E, $4D, VK_OEM_COMMA, VK_OEM_PERIOD, VK_OEM_2, VK_OEM_3
   );
 
+  CyrTableLow = $0401;
+  CyrTableHigh = $0451;
+
+var
+  GEnToRuAscii: array[0..127] of Char;
+  GRuToEnAscii: array[0..127] of Char;
+  GSwapAscii: array[0..127] of Char;
+  GRuToEnCyr: array[CyrTableLow..CyrTableHigh] of Char;
+  GRussianLetterKeyAscii: array[0..127] of Boolean;
+  GVKToIndex: array[0..255] of ShortInt;
+
 function IsCyrillicLetter(C: Char): Boolean;
 begin
   Result := ((C >= 'А') and (C <= 'я')) or (C = 'Ё') or (C = 'ё');
@@ -298,104 +309,91 @@ end;
 
 function ConvertChar(AChar: Char; AFromLang: TLangKind): Char;
 var
-  Idx: Integer;
+  Code: Word;
 begin
-  Result := AChar;
+  Code := Ord(AChar);
   if AFromLang = lkEN then
   begin
-    Idx := Pos(AChar, EnLower);
-    if Idx > 0 then
-      Exit(RuLower[Idx]);
-    Idx := Pos(AChar, EnUpper);
-    if Idx > 0 then
-      Exit(RuUpper[Idx]);
-    Exit;
+    if Code <= 127 then
+      Exit(GEnToRuAscii[Code]);
+    Exit(AChar);
   end;
   if AFromLang = lkRU then
   begin
-    Idx := Pos(AChar, RuLower);
-    if Idx > 0 then
-      Exit(EnLower[Idx]);
-    Idx := Pos(AChar, RuUpper);
-    if Idx > 0 then
-      Exit(EnUpper[Idx]);
-    Exit;
+    if Code <= 127 then
+      Exit(GRuToEnAscii[Code]);
+    if (Code >= CyrTableLow) and (Code <= CyrTableHigh) then
+      Exit(GRuToEnCyr[Code]);
+    if AChar = #$2116 then
+      Exit('#');
+    Exit(AChar);
   end;
   Result := ConvertCharSwap(AChar);
 end;
 
 function ConvertString(const AText: string; AFromLang: TLangKind): string;
 var
-  I: Integer;
+  I, Len: Integer;
 begin
-  SetLength(Result, Length(AText));
-  for I := 1 to Length(AText) do
+  Len := Length(AText);
+  if Len = 0 then
+    Exit('');
+  SetLength(Result, Len);
+  for I := 1 to Len do
     Result[I] := ConvertChar(AText[I], AFromLang);
 end;
 
 function ConvertCharSwap(AChar: Char): Char;
 var
-  Idx: Integer;
+  Code: Word;
 begin
+  Code := Ord(AChar);
+  if Code <= 127 then
+    Exit(GSwapAscii[Code]);
+  if (Code >= CyrTableLow) and (Code <= CyrTableHigh) then
+    Exit(GRuToEnCyr[Code]);
+  if AChar = #$2116 then
+    Exit('#');
   Result := AChar;
-
-  // Latin lower -> Cyrillic lower
-  Idx := Pos(AChar, EnLower);
-  if Idx > 0 then
-    Exit(RuLower[Idx]);
-
-  // Latin upper -> Cyrillic upper
-  Idx := Pos(AChar, EnUpper);
-  if Idx > 0 then
-    Exit(RuUpper[Idx]);
-
-  // Cyrillic lower -> Latin lower
-  Idx := Pos(AChar, RuLower);
-  if Idx > 0 then
-    Exit(EnLower[Idx]);
-
-  // Cyrillic upper -> Latin upper
-  Idx := Pos(AChar, RuUpper);
-  if Idx > 0 then
-    Exit(EnUpper[Idx]);
 end;
 
 function ConvertStringSwap(const AText: string): string;
 var
-  I: Integer;
+  I, Len: Integer;
 begin
-  SetLength(Result, Length(AText));
-  for I := 1 to Length(AText) do
+  Len := Length(AText);
+  if Len = 0 then
+    Exit('');
+  SetLength(Result, Len);
+  for I := 1 to Len do
     Result[I] := ConvertCharSwap(AText[I]);
 end;
 
 function IsRussianLetterKey(AChar: Char): Boolean;
 begin
-  Result := CharInSet(AChar, [',', '.', ';', '''', '[', ']', '`', ':', '<', '>',
-    '"', '{', '}', '~']);
+  Result := (Ord(AChar) <= 127) and GRussianLetterKeyAscii[Ord(AChar)];
 end;
 
 function MapVirtualKeyToChar(VKCode: DWORD; IsShift: Boolean; ALang: TLangKind): Char;
 var
-  I: Integer;
+  Idx: ShortInt;
 begin
   Result := #0;
-
-  for I := Low(VKOrder) to High(VKOrder) do
+  if VKCode <= 255 then
   begin
-    if VKOrder[I] <> VKCode then
-      Continue;
-
-    if ALang = lkRU then
+    Idx := GVKToIndex[VKCode];
+    if Idx >= 0 then
     begin
+      if ALang = lkRU then
+      begin
+        if IsShift then
+          Exit(RuUpper[Idx + 1]);
+        Exit(RuLower[Idx + 1]);
+      end;
       if IsShift then
-        Exit(RuUpper[I + 1]);
-      Exit(RuLower[I + 1]);
+        Exit(EnUpper[Idx + 1]);
+      Exit(EnLower[Idx + 1]);
     end;
-
-    if IsShift then
-      Exit(EnUpper[I + 1]);
-    Exit(EnLower[I + 1]);
   end;
 
   if VKCode = VK_OEM_MINUS then
@@ -425,5 +423,92 @@ begin
   if (VKCode >= Ord('0')) and (VKCode <= Ord('9')) then
     Result := Char(VKCode);
 end;
+
+procedure InitLayoutTables;
+var
+  I: Integer;
+  Code: Word;
+begin
+  for I := 0 to 127 do
+  begin
+    GEnToRuAscii[I] := Char(I);
+    GRuToEnAscii[I] := Char(I);
+    GSwapAscii[I] := Char(I);
+    GRussianLetterKeyAscii[I] := False;
+  end;
+  for I := CyrTableLow to CyrTableHigh do
+    GRuToEnCyr[I] := Char(I);
+  for I := 0 to 255 do
+    GVKToIndex[I] := -1;
+
+  // Fill in reverse priority order so earlier entries win just like Pos().
+  for I := Length(EnUpper) downto 1 do
+  begin
+    Code := Ord(EnUpper[I]);
+    if Code <= 127 then
+      GEnToRuAscii[Code] := RuUpper[I];
+  end;
+  for I := Length(EnLower) downto 1 do
+  begin
+    Code := Ord(EnLower[I]);
+    if Code <= 127 then
+      GEnToRuAscii[Code] := RuLower[I];
+  end;
+
+  for I := Length(RuUpper) downto 1 do
+  begin
+    Code := Ord(RuUpper[I]);
+    if Code <= 127 then
+      GRuToEnAscii[Code] := EnUpper[I]
+    else if (Code >= CyrTableLow) and (Code <= CyrTableHigh) then
+      GRuToEnCyr[Code] := EnUpper[I];
+  end;
+  for I := Length(RuLower) downto 1 do
+  begin
+    Code := Ord(RuLower[I]);
+    if Code <= 127 then
+      GRuToEnAscii[Code] := EnLower[I]
+    else if (Code >= CyrTableLow) and (Code <= CyrTableHigh) then
+      GRuToEnCyr[Code] := EnLower[I];
+  end;
+
+  // ConvertCharSwap priority: EnLower > EnUpper > RuLower > RuUpper.
+  for I := Length(RuUpper) downto 1 do
+  begin
+    Code := Ord(RuUpper[I]);
+    if Code <= 127 then
+      GSwapAscii[Code] := EnUpper[I];
+  end;
+  for I := Length(RuLower) downto 1 do
+  begin
+    Code := Ord(RuLower[I]);
+    if Code <= 127 then
+      GSwapAscii[Code] := EnLower[I];
+  end;
+  for I := Length(EnUpper) downto 1 do
+  begin
+    Code := Ord(EnUpper[I]);
+    if Code <= 127 then
+      GSwapAscii[Code] := RuUpper[I];
+  end;
+  for I := Length(EnLower) downto 1 do
+  begin
+    Code := Ord(EnLower[I]);
+    if Code <= 127 then
+      GSwapAscii[Code] := RuLower[I];
+  end;
+
+  for I := 0 to 127 do
+    if CharInSet(AnsiChar(I), [',', '.', ';', '''', '[', ']', '`', ':', '<',
+      '>', '"', '{', '}', '~']) then
+      GRussianLetterKeyAscii[I] := True;
+
+  for I := Low(VKOrder) to High(VKOrder) do
+    if VKOrder[I] <= 255 then
+      GVKToIndex[VKOrder[I]] := ShortInt(I);
+end;
+
+initialization
+  InitLayoutTables;
 
 end.

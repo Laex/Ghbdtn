@@ -553,7 +553,11 @@ const
     'DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD' +
     'DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD';
 
-function EnglishIndex(C: Char): Integer;
+var
+  GEnglishCostTable: TArray<Byte>;
+  GRussianCostTable: TArray<Byte>;
+
+function EnglishIndex(C: Char): Integer; inline;
 begin
   if (C >= 'a') and (C <= 'z') then
     Result := Ord(C) - Ord('a')
@@ -563,7 +567,7 @@ begin
     Result := EnglishLetters;
 end;
 
-function RussianIndex(C: Char): Integer;
+function RussianIndex(C: Char): Integer; inline;
 begin
   if C = 'ё' then
     C := 'е';
@@ -580,31 +584,60 @@ const
   // strings do not look cheap under a language model; hyphens stay neutral.
   OtherCharCost = 52;
 
-function ModelCost(const AWord, ACosts: string; ALetters: Integer;
-  ARussian: Boolean; AWithEnd: Boolean): Integer;
+procedure BuildCostTable(const ACosts: string; out ATable: TArray<Byte>);
 var
-  I, Rows, Width, Prev2, Prev, Next, Cell: Integer;
+  I, V: Integer;
+begin
+  SetLength(ATable, Length(ACosts));
+  for I := 1 to Length(ACosts) do
+  begin
+    V := Ord(ACosts[I]) - CostBase;
+    if V < 0 then
+      V := 0
+    else if V > 255 then
+      V := 255;
+    ATable[I - 1] := Byte(V);
+  end;
+end;
+
+function ModelCost(const AWord: string; const ATable: TArray<Byte>;
+  ALetters: Integer; ARussian: Boolean; AWithEnd: Boolean): Integer;
+var
+  I, Len, Width, Prev2, Prev, Next, Cell: Integer;
+  TablePtr: PByte;
+  C: Char;
 begin
   Result := 0;
-  Rows := ALetters + 2;
+  Len := Length(AWord);
   Width := ALetters + 2;
   Prev2 := 0;
   Prev := 0;
-  for I := 1 to Length(AWord) + Ord(AWithEnd) do
+  TablePtr := PByte(ATable);
+  for I := 1 to Len + Ord(AWithEnd) do
   begin
-    if I > Length(AWord) then
-      Next := ALetters + 1
-    else if ARussian then
-      Next := RussianIndex(AWord[I])
-    else
-      Next := EnglishIndex(AWord[I]);
-    Cell := Ord(ACosts[(Prev2 * Rows + Prev) * Width + Next + 1]) - CostBase;
-    if (I <= Length(AWord)) and (Next = ALetters) then
+    if I > Len then
     begin
-      if (not ARussian) and IsRussianLetterKey(AWord[I]) then
-        Cell := InnerKeyCost
-      else if AWord[I] <> '-' then
-        Cell := OtherCharCost;
+      Next := ALetters + 1;
+      Cell := TablePtr[(Prev2 * Width + Prev) * Width + Next];
+    end
+    else
+    begin
+      C := AWord[I];
+      if ARussian then
+        Next := RussianIndex(C)
+      else
+        Next := EnglishIndex(C);
+      if Next = ALetters then
+      begin
+        if (not ARussian) and IsRussianLetterKey(C) then
+          Cell := InnerKeyCost
+        else if C <> '-' then
+          Cell := OtherCharCost
+        else
+          Cell := TablePtr[(Prev2 * Width + Prev) * Width + Next];
+      end
+      else
+        Cell := TablePtr[(Prev2 * Width + Prev) * Width + Next];
     end;
     Inc(Result, Cell);
     Prev2 := Prev;
@@ -616,8 +649,8 @@ function WordModelCost(const ALower: string; ALang: TLangKind;
   AWithEnd: Boolean): Integer;
 begin
   case ALang of
-    lkEN: Result := ModelCost(ALower, EnglishCosts, EnglishLetters, False, AWithEnd);
-    lkRU: Result := ModelCost(ALower, RussianCosts, RussianLetters, True, AWithEnd);
+    lkEN: Result := ModelCost(ALower, GEnglishCostTable, EnglishLetters, False, AWithEnd);
+    lkRU: Result := ModelCost(ALower, GRussianCostTable, RussianLetters, True, AWithEnd);
   else
     Result := 0;
   end;
@@ -632,5 +665,9 @@ function LetterModelPrefixCost(const ALower: string; ALang: TLangKind): Integer;
 begin
   Result := WordModelCost(ALower, ALang, False);
 end;
+
+initialization
+  BuildCostTable(EnglishCosts, GEnglishCostTable);
+  BuildCostTable(RussianCosts, GRussianCostTable);
 
 end.

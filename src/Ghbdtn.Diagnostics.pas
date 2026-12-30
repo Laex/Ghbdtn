@@ -57,6 +57,7 @@ var
   DiagnosticsLock: TCriticalSection;
   DiagnosticsPath: string;
   RequestedLevel: TDiagnosticsLevel;
+  EffectiveLevelAtomic: Integer;
 
 function ExceptionErrorCode(E: Exception): Integer;
 begin
@@ -68,19 +69,7 @@ end;
 
 function EffectiveDiagnosticsLevel: TDiagnosticsLevel;
 begin
-  if DiagnosticsLock = nil then
-    Exit(dlOff);
-  DiagnosticsLock.Acquire;
-  try
-{$IFDEF RELEASE}
-    if RequestedLevel > dlError then
-      Result := dlError
-    else
-{$ENDIF}
-      Result := RequestedLevel;
-  finally
-    DiagnosticsLock.Release;
-  end;
+  Result := TDiagnosticsLevel(TInterlocked.CompareExchange(EffectiveLevelAtomic, 0, 0));
 end;
 
 function DiagnosticEventName(AEvent: TDiagnosticEvent): string;
@@ -113,6 +102,8 @@ end;
 
 procedure ConfigureDiagnostics(const AFilePath: string;
   ALevel: TDiagnosticsLevel);
+var
+  Effective: TDiagnosticsLevel;
 begin
   if DiagnosticsLock = nil then
     Exit;
@@ -120,6 +111,12 @@ begin
   try
     DiagnosticsPath := AFilePath;
     RequestedLevel := ALevel;
+    Effective := ALevel;
+{$IFDEF RELEASE}
+    if Effective > dlError then
+      Effective := dlError;
+{$ENDIF}
+    TInterlocked.Exchange(EffectiveLevelAtomic, Ord(Effective));
   finally
     DiagnosticsLock.Release;
   end;
@@ -212,8 +209,10 @@ end;
 initialization
   DiagnosticsLock := TCriticalSection.Create;
   RequestedLevel := dlOff;
+  EffectiveLevelAtomic := Ord(dlOff);
 
 finalization
+  TInterlocked.Exchange(EffectiveLevelAtomic, Ord(dlOff));
   FreeAndNil(DiagnosticsLock);
 
 end.

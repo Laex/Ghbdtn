@@ -9,6 +9,8 @@ uses
   Ghbdtn.Layout,
   Ghbdtn.Translit,
   Ghbdtn.Buffer,
+  Ghbdtn.LineBuffer,
+  Ghbdtn.WindowContext,
   Ghbdtn.FieldWatch,
   Ghbdtn.Hotkeys,
   Ghbdtn.KeyState,
@@ -52,13 +54,10 @@ type
     FLastHKL: HKL;
     FSuppressLayoutSoundUntil: UInt64;
     FFocusLayoutQuietUntil: UInt64;
-    FLastWindow: HWND;
+    FWindowContext: TWindowContext;
     FLastNotifiedWindow: HWND;
-    FCurrentProcess: string;
-    FLastExternalWindow: HWND;
-    FLastExternalProcess: string;
-    FWindowContextReady: Boolean;
-    FTemporarilyDisabledProcess: string;
+    FCachedHotkeys: THotkeyMap;
+    FHotkeysStamp: Integer;
     FLastConvertedText: string;
     FLastUndoOriginal: string;
     FLastConvertedLen: Integer;
@@ -77,7 +76,7 @@ type
     FCaseFixTick: UInt64;
     FCaseFixLearn: string;
     FIgnoredTapTick: UInt64;
-    FLineText: string;
+    FLine: TTypedLine;
     // The mark the last word delimiter left in the text when it differs from
     // the key pressed ("?" typed on the English layout is "," once switched).
     FDelimiterAsTyped: Char;
@@ -167,7 +166,6 @@ type
       ATranslit: TTranslitDirection);
     procedure SecureFieldEntered(AKind: TSecureFieldKind);
     function IgnoredReason: string;
-    function GetProcessNameForWindow(AWindow: HWND): string;
     procedure SyncForegroundContext(AWindow: HWND);
     procedure QueueSettingsSave;
     procedure EnqueueWork(const AItem: TInputWorkItem);
@@ -202,6 +200,7 @@ type
     function CurrentLearningProcess: string;
     procedure RememberCaseText(const AText: string);
     procedure RunCaseCommand(AMode: TCaseMode);
+    procedure ToggleTrayLayout;
     procedure RunTranslitCommand(ADirection: TTranslitDirection);
     procedure RememberSelectionConversion(const AOriginal, AConverted: string);
     property OnLangChange: TLangChangeEvent read FOnLangChange write FOnLangChange;
@@ -225,7 +224,6 @@ uses
   System.Character,
   System.Classes,
   Ghbdtn.CaretHint,
-  Ghbdtn.Fullscreen,
   Ghbdtn.Fixer,
   Ghbdtn.Sound,
   Ghbdtn.Diagnostics,
@@ -236,7 +234,6 @@ const
   LeftShiftMinInterval = 0;
   LeftShiftMaxInterval = 650;
   CtrlTapMaxHoldMs = 400;
-  MaxLineChars = 512;
   CodeFenceKeyCount = 3;
   SelectionArmWindowMs = 4000;
   FieldWatcherShutdownWaitMs = 250;
@@ -248,14 +245,8 @@ const
   LessonNone = 0;
   LessonWeakReject = 1;
   LessonStrongReject = 2;
-  ProcessQueryLimitedInformation = $1000;
-
-function QueryFullProcessImageNameW(AProcess: THandle; AFlags: DWORD;
-  AExeName: PWideChar; var ASize: DWORD): BOOL; stdcall;
-  external kernel32 name 'QueryFullProcessImageNameW';
 
 function IsNavigationOrEditKey(AVirtualKey: DWORD): Boolean; forward;
-function IsOwnWindow(AWindow: HWND): Boolean; forward;
 
 function LowLevelKeyboardProc(Code: Integer; WParam: WPARAM;
   LParam: LPARAM): LRESULT; stdcall;
@@ -387,33 +378,9 @@ begin
   end;
 end;
 
-function TKbdHookManager.GetProcessNameForWindow(AWindow: HWND): string;
-begin
-  Result := ProcessImagePathOfWindow(AWindow);
-end;
-
 function ProcessImagePathOfWindow(AWindow: HWND): string;
-var
-  ProcessId: DWORD;
-  ProcessHandle: THandle;
-  Buffer: array[0..MAX_PATH] of Char;
-  Size: DWORD;
 begin
-  Result := '';
-  GetWindowThreadProcessId(AWindow, ProcessId);
-  // The limited right is enough for QueryFullProcessImageName and, unlike
-  // PROCESS_VM_READ, is granted for elevated processes too.
-  ProcessHandle := OpenProcess(ProcessQueryLimitedInformation, False,
-    ProcessId);
-  if ProcessHandle = 0 then
-    Exit;
-  try
-    Size := Length(Buffer);
-    if QueryFullProcessImageNameW(ProcessHandle, 0, Buffer, Size) then
-      SetString(Result, Buffer, Size);
-  finally
-    CloseHandle(ProcessHandle);
-  end;
+  Result := QueryWindowProcessImagePath(AWindow);
 end;
 
 procedure TKbdHookManager.ClearLastConversion;
@@ -540,18 +507,7 @@ begin
   if (APunctuation <> #0) or not (AVKCode in [VK_SPACE, VK_RETURN, VK_TAB]) or
      FGloballyPaused or not CurrentProfile.AutoSwitchEnabled then
     Exit;
-  if AppSettings.FixPunctuationSpacing then
-    Include(Result, lfSpacing);
-  if AppSettings.FixLetterTypos then
-    Include(Result, lfLetterTypos);
-  if AppSettings.CapitalizeSentences then
-    Include(Result, lfSentenceCapital);
-  if AppSettings.TypographicDash then
-    Include(Result, lfDash);
-  if AppSettings.TypographicQuotes then
-    Include(Result, lfQuotes);
-  if AppSettings.RemoveRepeatedWords then
-    Include(Result, lfRepeatedWord);
+  Result := AppSettings.LineFixFlags;
 end;
 
 { A second space typed after a space that follows text is swallowed. }
@@ -559,7 +515,7 @@ function TKbdHookManager.ConsumeRedundantSpace(AVKCode: DWORD;
   APunctuation: Char): Boolean;
 begin
   Result := (AVKCode = VK_SPACE) and FInputBuffer.IsEmpty and
-    IsRedundantSpace(FLineText) and
+    IsRedundantSpace(FLine.Text) and
     (lfSpacing in ActiveLineFixes(AVKCode, APunctuation));
   if Result then
     FConsumedDelimiterVK := Word(AVKCode);
@@ -582,13 +538,15 @@ var
   Kept: TNeverSwitchCallback;
 begin
   Result := False;
-  Fixes := ActiveLineFixes(AVKCode, APunctuation);
-  if (Fixes = []) or FEarlyActive or (FLineText = '') then
+  if FEarlyActive or FLine.IsEmpty then
     Exit;
   if ABeforeWordCheck and not FInputBuffer.IsEmpty and
      not ((FInputBuffer.BufferLength = 1) and
           not FInputBuffer.BufferText[1].IsLetterOrDigit and
-          (FInputBuffer.BufferText[1] = FLineText[Length(FLineText)])) then
+          (FInputBuffer.BufferText[1] = FLine.LastChar)) then
+    Exit;
+  Fixes := ActiveLineFixes(AVKCode, APunctuation);
+  if Fixes = [] then
     Exit;
   case AVKCode of
     VK_RETURN: Delimiter := #13;
@@ -601,8 +559,8 @@ begin
     begin
       Result := AppSettings.IsCaseFixKept(AWord);
     end;
-  if not TryFixLineTail(FLineText, Delimiter, Fixes, Kept, Old, NewText,
-       Learn) or (Old > Length(FLineText)) then
+  if not TryFixLineTail(FLine.Text, Delimiter, Fixes, Kept, Old, NewText,
+       Learn) or (Old > FLine.CharLength) then
     Exit;
   FillChar(Item, SizeOf(Item), 0);
   Item.Kind := iwReplaceWord;
@@ -614,7 +572,7 @@ begin
   Item.KeepLayout := True;
   ClearLastCase;
   ClearLastConversion;
-  FCaseFixOriginal := Copy(FLineText, Length(FLineText) - Old + 1, Old);
+  FCaseFixOriginal := FLine.TailCopy(Old);
   LineReplaceTail(Old, NewText);
   FCaseFixShown := NewText;
   FCaseFixTrailingVK := Word(AVKCode);
@@ -630,7 +588,7 @@ procedure TKbdHookManager.ResetContext;
 begin
   FInputBuffer.Clear;
   ClearEarlySwitch;
-  FLineText := '';
+  FLine.Clear;
   FLeftCtrl.Spoil;
   FRightCtrl.Spoil;
   ClearLastConversion;
@@ -821,28 +779,11 @@ begin
 end;
 
 procedure TKbdHookManager.SyncForegroundContext(AWindow: HWND);
-var
-  ProcessId: DWORD;
-  WindowClass: array[0..255] of Char;
 begin
-  if (AWindow = FLastWindow) and FWindowContextReady then
-    Exit;
-  if AWindow <> FLastWindow then
+  if FWindowContext.Sync(AWindow) then
   begin
-    FLastWindow := AWindow;
     ResetContext;
     FPhrase := EmptyPhrase;
-  end;
-  FCurrentProcess := GetProcessNameForWindow(AWindow);
-  FWindowContextReady := True;
-  ProcessId := 0;
-  GetWindowThreadProcessId(AWindow, ProcessId);
-  WindowClass[0] := #0;
-  GetClassName(AWindow, WindowClass, Length(WindowClass));
-  if IsUsableExternalTarget(ProcessId, GetCurrentProcessId, WindowClass) then
-  begin
-    FLastExternalWindow := AWindow;
-    FLastExternalProcess := FCurrentProcess;
   end;
 end;
 
@@ -911,11 +852,7 @@ end;
 
 function TKbdHookManager.IsFullscreenPaused: Boolean;
 begin
-  if not AppSettings.PauseInFullscreen then
-    Exit(False);
-  // Read the cached state updated by the periodic timer so WH_KEYBOARD_LL
-  // never invokes shell RPCs.
-  Result := IsForegroundFullscreenCached;
+  Result := FWindowContext.IsFullscreenPaused;
 end;
 
 { Focus moved into a password or an e-mail field: those take Latin text, so a
@@ -931,9 +868,9 @@ begin
     Exit;
   CurrentWindow := GetForegroundWindow;
   SyncForegroundContext(CurrentWindow);
-  if not FWindowContextReady then
+  if not FWindowContext.Ready then
     Exit;
-  if AppSettings.IsProcessExcluded(FCurrentProcess) then
+  if FWindowContext.IsExcluded then
     Exit;
   Profile := CurrentProfile;
   if not Profile.AutoSwitchEnabled then
@@ -958,33 +895,23 @@ end;
 
 function TKbdHookManager.CurrentApplicationEnabled: Boolean;
 begin
-  Result := FWindowContextReady and
-    not AppSettings.IsProcessExcluded(FCurrentProcess) and
-    not SameText(FCurrentProcess, FTemporarilyDisabledProcess) and
-    not IsFullscreenPaused;
+  Result := FWindowContext.IsApplicationEnabled;
 end;
 
 function TKbdHookManager.CurrentProfile: TApplicationProfile;
 begin
-  Result := AppSettings.ResolveProfile(FCurrentProcess);
+  Result := FWindowContext.Profile;
 end;
 
 procedure TKbdHookManager.ToggleCurrentApplicationDisabled;
 begin
-  if (FLastExternalProcess = '') or not IsWindow(FLastExternalWindow) then
-    Exit;
-  if SameText(FLastExternalProcess, FTemporarilyDisabledProcess) then
-    FTemporarilyDisabledProcess := ''
-  else
-    FTemporarilyDisabledProcess := FLastExternalProcess;
-  ResetContext;
+  if FWindowContext.ToggleTemporarilyDisabled then
+    ResetContext;
 end;
 
 function TKbdHookManager.IsCurrentApplicationDisabled: Boolean;
 begin
-  Result := (FLastExternalProcess <> '') and
-    IsWindow(FLastExternalWindow) and
-    SameText(FLastExternalProcess, FTemporarilyDisabledProcess);
+  Result := FWindowContext.IsTemporarilyDisabled;
 end;
 
 procedure TKbdHookManager.QueueSettingsSave;
@@ -998,31 +925,21 @@ end;
 
 procedure TKbdHookManager.ToggleCurrentApplicationRule;
 begin
-  if (FLastExternalProcess = '') or not IsWindow(FLastExternalWindow) then
+  if not FWindowContext.ToggleExternalAutoSwitchRule then
     Exit;
-  AppSettings.SetApplicationRule(FLastExternalProcess,
-    not AppSettings.IsAutoSwitchEnabledFor(FLastExternalProcess));
   QueueSettingsSave;
   ResetContext;
 end;
 
 function TKbdHookManager.IsCurrentApplicationAutoSwitchEnabled: Boolean;
 begin
-  Result := (FLastExternalProcess <> '') and
-    IsWindow(FLastExternalWindow) and
-    AppSettings.IsAutoSwitchEnabledFor(FLastExternalProcess);
+  Result := FWindowContext.IsExternalAutoSwitchEnabled;
 end;
 
 procedure TKbdHookManager.AddCurrentApplicationToExclusions;
-var
-  ProcessName: string;
 begin
-  if not IsWindow(FLastExternalWindow) then
+  if not FWindowContext.AddExternalToExclusions then
     Exit;
-  ProcessName := LowerCase(ExtractFileName(FLastExternalProcess));
-  if (ProcessName = '') or AppSettings.IsProcessExcluded(ProcessName) then
-    Exit;
-  AppSettings.AddExclusion(ProcessName);
   QueueSettingsSave;
   ResetContext;
 end;
@@ -1061,9 +978,7 @@ end;
 
 function TKbdHookManager.LearningProcessName: string;
 begin
-  Result := LowerCase(ExtractFileName(FCurrentProcess));
-  if Result = '' then
-    Result := LowerCase(ExtractFileName(FLastExternalProcess));
+  Result := FWindowContext.LearningProcessName;
 end;
 
 procedure TKbdHookManager.RememberConversionLesson(AAction: TLearningAction);
@@ -1163,38 +1078,11 @@ end;
 function TKbdHookManager.TryLastWordBeforeSpaces(var AItem: TInputWorkItem;
   out AWord: string): Boolean;
 var
-  Tail, WordEnd, WordStart, I: Integer;
-  HasLetter: Boolean;
   Original, Converted: string;
 begin
-  Result := False;
-  AWord := '';
-  Tail := Length(FLineText);
-  WordEnd := Tail;
-  while (WordEnd > 0) and CharInSet(FLineText[WordEnd], [' ', #9]) do
-    Dec(WordEnd);
-  if (WordEnd = 0) or (WordEnd = Tail) then
+  Result := FLine.TryLastWordBeforeSpaces(AWord, Original, Converted);
+  if not Result then
     Exit;
-  WordStart := WordEnd;
-  while (WordStart > 1) and not CharInSet(FLineText[WordStart - 1], [' ', #9, #10, #13]) do
-    Dec(WordStart);
-  HasLetter := False;
-  for I := WordStart to WordEnd do
-    if FLineText[I].IsLetter then
-    begin
-      HasLetter := True;
-      Break;
-    end;
-  if not HasLetter then
-    Exit;
-  AWord := Copy(FLineText, WordStart, WordEnd - WordStart + 1);
-  Original := Copy(FLineText, WordStart, Tail - WordStart + 1);
-  Converted := ConvertStringSwap(AWord) + Copy(FLineText, WordEnd + 1, Tail - WordEnd);
-  if Converted = Original then
-  begin
-    AWord := '';
-    Exit;
-  end;
   AItem.Kind := iwReplaceBeforeCaret;
   AItem.OldWordLength := CaretStepCount(Original);
   AItem.ExpectedText := Original;
@@ -1202,7 +1090,6 @@ begin
   AItem.SwitchLayoutAfter := True;
   LineReplaceTail(Length(Original), Converted);
   ClearLastConversion;
-  Result := True;
 end;
 
 { A run of signs such as "///" typed last is swapped to the other layout
@@ -1210,18 +1097,11 @@ end;
   a word. }
 function TKbdHookManager.TryTrailingSymbolRun(var AItem: TInputWorkItem): Boolean;
 var
-  RunStart: Integer;
   Original, Converted: string;
 begin
-  RunStart := Length(FLineText) + 1;
-  while (RunStart > 1) and IsCaretSymbolChar(FLineText[RunStart - 1]) do
-    Dec(RunStart);
-  if RunStart > Length(FLineText) then
-    Exit(False);
-  Original := Copy(FLineText, RunStart, MaxInt);
-  Converted := ConvertStringSwap(Original);
-  if Converted = Original then
-    Exit(False);
+  Result := FLine.TryTrailingSymbolRun(Original, Converted);
+  if not Result then
+    Exit;
   AItem.Kind := iwReplaceBeforeCaret;
   AItem.OldWordLength := CaretStepCount(Original);
   AItem.ExpectedText := Original;
@@ -1229,7 +1109,6 @@ begin
   AItem.SwitchLayoutAfter := True;
   LineReplaceTail(Length(Original), Converted);
   ClearLastConversion;
-  Result := True;
 end;
 
 procedure TKbdHookManager.HandleDoubleLeftShift;
@@ -1417,7 +1296,8 @@ procedure TKbdHookManager.QueueTextCommand(AMode: TCaseMode;
 var
   Item: TInputWorkItem;
 begin
-  if (FLastExternalProcess = '') or not IsWindow(FLastExternalWindow) then
+  if (FWindowContext.LastExternalProcess = '') or
+     not IsWindow(FWindowContext.LastExternalWindow) then
     Exit;
   FillChar(Item, SizeOf(Item), 0);
   Item.Kind := iwReplaceSelection;
@@ -1425,9 +1305,26 @@ begin
   Item.CaseCycle := True;
   Item.CaseMode := AMode;
   Item.Translit := ATranslit;
-  Item.TargetWindow := FLastExternalWindow;
+  Item.TargetWindow := FWindowContext.LastExternalWindow;
   Item.ActivateTarget := True;
-  Item.LearningProcess := FLastExternalProcess;
+  Item.LearningProcess := FWindowContext.LastExternalProcess;
+  ResetContext;
+  EnqueueWork(Item);
+end;
+
+procedure TKbdHookManager.ToggleTrayLayout;
+var
+  Item: TInputWorkItem;
+begin
+  SyncForegroundContext(GetForegroundWindow);
+  if not IsWindow(FWindowContext.LastExternalWindow) then
+    Exit;
+  Item := Default(TInputWorkItem);
+  Item.Kind := iwSwitchLayout;
+  Item.TargetWindow := FWindowContext.LastExternalWindow;
+  Item.ActivateTarget := True;
+  Item.PlaySwitchSound := AppSettings.ResolveProfile(
+    FWindowContext.LastExternalProcess).SoundOnSwitch;
   ResetContext;
   EnqueueWork(Item);
 end;
@@ -1546,7 +1443,12 @@ begin
     Exit;
   FHotkeyPending := False;
   Hotkey := MakeHotkey(AVirtualKey, HeldModifiers);
-  if not AppSettings.TryFindHotkey(Hotkey, Action) or
+  if FHotkeysStamp <> AppSettings.ConfigStamp then
+  begin
+    FCachedHotkeys := AppSettings.Hotkeys;
+    FHotkeysStamp := AppSettings.ConfigStamp;
+  end;
+  if not TryFindHotkeyAction(FCachedHotkeys, Hotkey, Action) or
      not AcceptsHotkey(Action) then
     Exit;
   SpoilTapGestures;
@@ -1651,8 +1553,7 @@ begin
   ClearCaseFix;
   // Backspace erases the delimiter first, so it is not part of an undo.
   FSwitchDelimiter := Default(TSwitchDelimiter);
-  if FLineText <> '' then
-    Delete(FLineText, Length(FLineText), 1);
+  FLine.RemoveLastChar;
   FInputBuffer.RemoveLastChar;
   if FEarlyActive and FInputBuffer.IsEmpty then
     FEarlyBlocked := True;
@@ -1746,10 +1647,13 @@ function TKbdHookManager.HandleWordDelimiterCore(ALang: TLangKind;
 var
   Analysis: TAnalysisResult;
   Item: TInputWorkItem;
-    NeverSwitch: TNeverSwitchCallback;
+  NeverSwitch: TNeverSwitchCallback;
   PreferSwitch: TPreferSwitchCallback;
   Profile: TApplicationProfile;
   ProcessName: string;
+  CachedLearnWord: string;
+  CachedLearnDecision: TLearningDecision;
+  HasCachedLearn: Boolean;
   QuestionArmed: Boolean;
   MarkerText, ShortPrefix: string;
   TrailingMark: Char;
@@ -1822,15 +1726,30 @@ begin
   if Profile.AutoSwitchEnabled and not FGloballyPaused then
   begin
     ProcessName := LearningProcessName;
+    CachedLearnWord := '';
+    CachedLearnDecision := ldNone;
+    HasCachedLearn := False;
     NeverSwitch :=
       function(const AWord: string): Boolean
       begin
-        Result := AppSettings.IsNeverSwitchWord(AWord, ProcessName);
+        if (not HasCachedLearn) or (AWord <> CachedLearnWord) then
+        begin
+          CachedLearnWord := AWord;
+          CachedLearnDecision := AppSettings.LookupLearningDecision(AWord, ProcessName);
+          HasCachedLearn := True;
+        end;
+        Result := CachedLearnDecision = ldNeverSwitch;
       end;
     PreferSwitch :=
       function(const AWord: string): Boolean
       begin
-        Result := AppSettings.IsPreferSwitchWord(AWord, ProcessName);
+        if (not HasCachedLearn) or (AWord <> CachedLearnWord) then
+        begin
+          CachedLearnWord := AWord;
+          CachedLearnDecision := AppSettings.LookupLearningDecision(AWord, ProcessName);
+          HasCachedLearn := True;
+        end;
+        Result := CachedLearnDecision = ldPreferSwitch;
       end;
     MarkerText := FInputBuffer.BufferText;
     Analysis := AnalyzeWord(MarkerText, ALang,
@@ -1856,8 +1775,8 @@ begin
         Item.NewText := ', ' + Analysis.ConvertedText;
         // "Ye? gjrf" -> "Ну, пока": the short word before "?" is Russian too.
         if (Analysis.TargetLang = lkRU) and
-           TryShortWordBeforeQuestion(FLineText, Length(MarkerText), ShortPrefix) and
-           not AppSettings.IsNeverSwitchWord(ShortPrefix.ToLower, LearningProcessName) then
+           TryShortWordBeforeQuestion(FLine.Text, Length(MarkerText), ShortPrefix) and
+           not AppSettings.IsNeverSwitchWord(ShortPrefix.ToLower, ProcessName) then
         begin
           Item.OldWordLength := Item.OldWordLength + Length(ShortPrefix);
           ShortExtra := Length(ShortPrefix) + 2;
@@ -1897,10 +1816,8 @@ begin
       Item.PlaySwitchSound := Profile.SoundOnSwitch;
       if ShortExtra = 0 then
         ShortPrefix := '';
-      if Length(FLineText) >= Length(MarkerText) + ShortExtra then
-        FLastUndoOriginal := Copy(FLineText,
-          Length(FLineText) - (Length(MarkerText) + ShortExtra) + 1,
-          Length(MarkerText) + ShortExtra)
+      if FLine.CharLength >= Length(MarkerText) + ShortExtra then
+        FLastUndoOriginal := FLine.TailCopy(Length(MarkerText) + ShortExtra)
       else
         FLastUndoOriginal := MarkerText;
       FLastConvertedText := ShortPrefix + Analysis.ConvertedText;
@@ -1985,7 +1902,7 @@ var
 begin
   AExtraOld := 0;
   APrefix := '';
-  Result := TryPrecedingShortWord(FLineText, AWordLength, Short) and
+  Result := TryPrecedingShortWord(FLine.Text, AWordLength, Short) and
     not AppSettings.IsNeverSwitchWord(Short.ToLower, LearningProcessName);
   if not Result then
     Exit;
@@ -2036,38 +1953,22 @@ begin
   FEarlyLang := lkUnknown;
 end;
 
-{ FLineText is what was typed since the caret last moved. The double Ctrl
-  gesture converts it; the worker checks it against the text in the editor
-  before replacing anything, so a line that drifted from the screen is left
-  alone. }
 procedure TKbdHookManager.LineAppend(AChar: Char);
 begin
-  FLineText := FLineText + AChar;
-  if Length(FLineText) > MaxLineChars then
-    Delete(FLineText, 1, Length(FLineText) - MaxLineChars);
+  FLine.Append(AChar);
 end;
 
 procedure TKbdHookManager.LineReplaceTail(AOldLength: Integer;
   const ANewText: string);
 begin
-  if (AOldLength < 0) or (AOldLength > Length(FLineText)) then
-  begin
-    FLineText := '';
-    Exit;
-  end;
-  Delete(FLineText, Length(FLineText) - AOldLength + 1, AOldLength);
-  FLineText := FLineText + ANewText;
+  FLine.ReplaceTail(AOldLength, ANewText);
 end;
 
 procedure TKbdHookManager.NoteLineDelimiter(AVKCode: DWORD;
   APunctuation: Char);
 begin
-  if AVKCode in [VK_RETURN, VK_TAB] then
-    FLineText := ''
-  else if APunctuation <> #0 then
-    LineAppend(APunctuation)
-  else if AVKCode = VK_SPACE then
-    LineAppend(' ');
+  FLine.NoteDelimiter(AVKCode in [VK_RETURN, VK_TAB], AVKCode = VK_SPACE,
+    APunctuation);
 end;
 
 procedure TKbdHookManager.TrackCtrlTap(AIsKeyDown, AIsKeyUp: Boolean);
@@ -2120,26 +2021,17 @@ var
   Line, Converted, ProcessName: string;
   NeverSwitch: TNeverSwitchCallback;
   PreferSwitch: TPreferSwitchCallback;
-  I: Integer;
-  HasLetter: Boolean;
 begin
   FillChar(Item, SizeOf(Item), 0);
   Item.TargetWindow := GetForegroundWindow;
   Profile := CurrentProfile;
   Item.PlaySwitchSound := Profile.SoundOnSwitch;
   Item.LearningProcess := LearningProcessName;
-  HasLetter := False;
-  for I := 1 to Length(FLineText) do
-    if FLineText[I].IsLetter then
-    begin
-      HasLetter := True;
-      Break;
-    end;
   if IsSelectionStillArmed and FInputBuffer.IsEmpty then
   begin
     Item.Kind := iwReplaceSelection;
   end
-  else if HasLetter then
+  else if FLine.HasLetter then
   begin
     ProcessName := LearningProcessName;
     NeverSwitch :=
@@ -2152,7 +2044,7 @@ begin
       begin
         Result := AppSettings.IsPreferSwitchWord(AWord, ProcessName);
       end;
-    Line := FLineText;
+    Line := FLine.Text;
     Converted := ConvertManualSelection(Line, Profile.HeuristicMode,
       NeverSwitch, PreferSwitch);
     if Converted = Line then
@@ -2165,7 +2057,7 @@ begin
     Item.ExpectedText := Line;
     Item.NewText := Converted;
     Item.SwitchLayoutAfter := True;
-    FLineText := Converted;
+    FLine.Text := Converted;
   end
   else
   begin
@@ -2191,7 +2083,7 @@ var
   Item: TInputWorkItem;
   NeverSwitch: TNeverSwitchCallback;
   ProcessName, Typed, ShortPrefix, ShortWord: string;
-  I, ShortExtra: Integer;
+  I, ShortExtra, MinLetters: Integer;
   QuestionFix: Boolean;
 begin
   Result := False;
@@ -2212,13 +2104,16 @@ begin
   begin
     if not AppSettings.EarlySwitchEnabled then
       Exit;
+    MinLetters := AppSettings.EarlySwitchLetters;
+    if Length(Typed) < MinLetters then
+      Exit;
     ProcessName := LearningProcessName;
     NeverSwitch :=
       function(const AWord: string): Boolean
       begin
         Result := AppSettings.IsNeverSwitchWord(AWord, ProcessName);
       end;
-    Analysis := AnalyzeWordPrefix(Typed, ALang, AppSettings.EarlySwitchLetters,
+    Analysis := AnalyzeWordPrefix(Typed, ALang, MinLetters,
       AProfile.HeuristicMode, NeverSwitch);
     if not Analysis.NeedsSwitch then
       Exit;
@@ -2232,7 +2127,7 @@ begin
   ShortExtra := 0;
   ShortPrefix := '';
   QuestionFix := FQuestionFixPending and (Analysis.TargetLang = lkRU) and
-    LineEndsWithQuestionBefore(FLineText, Length(Typed));
+    LineEndsWithQuestionBefore(FLine.Text, Length(Typed));
   FQuestionFixPending := False;
   if QuestionFix then
   begin
@@ -2240,7 +2135,7 @@ begin
     // the Russian "," once the next word turns out to be Russian.
     ShortExtra := 2;
     ShortPrefix := ', ';
-    if TryShortWordBeforeQuestion(FLineText, Length(Typed), ShortWord) and
+    if TryShortWordBeforeQuestion(FLine.Text, Length(Typed), ShortWord) and
        not AppSettings.IsNeverSwitchWord(ShortWord.ToLower, LearningProcessName) then
     begin
       Inc(ShortExtra, Length(ShortWord));
@@ -2313,7 +2208,7 @@ end;
 procedure TKbdHookManager.TrackCapturedInput(const AInput: TQueuedInput);
 var
   Shifted: Boolean;
-  Ch: Char;
+  Ch, Sep: Char;
   CurrentLang: TLangKind;
 begin
   if AInput.VirtualKey = VK_LSHIFT then
@@ -2389,11 +2284,12 @@ begin
       CurrentLang := GetForegroundLangKind;
     Shifted := ((GetAsyncKeyState(VK_SHIFT) and $8000) <> 0) xor
       ((GetKeyState(VK_CAPITAL) and 1) <> 0);
-    if KeyedWordSeparator(AInput.VirtualKey, Shifted, CurrentLang) <> #0 then
+    Sep := KeyedWordSeparator(AInput.VirtualKey, Shifted, CurrentLang);
+    if Sep <> #0 then
     begin
       if FInputBuffer.IsEmpty and (FLastConvertedText <> '') then
         NoteConversionKept;
-      LineAppend(KeyedWordSeparator(AInput.VirtualKey, Shifted, CurrentLang));
+      LineAppend(Sep);
       ClearEarlySwitch;
       FInputBuffer.Clear;
       FBackspaceRun := 0;
@@ -2411,15 +2307,6 @@ begin
     end;
     FBackspaceRun := 0;
   end;
-end;
-
-function IsOwnWindow(AWindow: HWND): Boolean;
-var
-  ProcessId: DWORD;
-begin
-  ProcessId := 0;
-  GetWindowThreadProcessId(AWindow, ProcessId);
-  Result := ProcessId = GetCurrentProcessId;
 end;
 
 function IsNavigationOrEditKey(AVirtualKey: DWORD): Boolean;
@@ -2449,11 +2336,11 @@ begin
   // sending has to be tracked and queued like any other.
   if IsOwnInput(Kbd^.dwExtraInfo) or (Kbd^.vkCode = VK_PACKET) then
     Exit;
-  if FCapturingHotkey and IsOwnWindow(GetForegroundWindow) then
+  if FCapturingHotkey and IsOwnProcessWindow(GetForegroundWindow) then
     Exit;
 
   CurrentWindow := GetForegroundWindow;
-  if CurrentWindow <> FLastWindow then
+  if CurrentWindow <> FWindowContext.LastWindow then
     FConsumedDelimiterVK := 0;
 
   Captured.VirtualKey := Word(Kbd^.vkCode);
@@ -2572,7 +2459,7 @@ begin
     begin
       // Shift+Insert pastes and Shift+arrows select: the tracked line no
       // longer matches the text before the caret.
-      FLineText := '';
+      FLine.Clear;
       FInputBuffer.Clear;
       ClearLastConversion;
       FBackspaceRun := 0;

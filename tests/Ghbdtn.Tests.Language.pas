@@ -33,16 +33,32 @@ type
     procedure WordFreqHasNoBrokenAccentFragmentsAndHandlesUnknown;
     [Test]
     procedure ReadingBoundsPathologicalEdgePunctuation;
+    [Test]
+    procedure HyphenatedCompoundWordsSwitchAndStayAccurate;
+    [Test]
+    procedure MixedLayoutWordKeepsOuterPunctuation;
+    [Test]
+    procedure SelectionConversionUsesSentenceContext;
+    [Test]
+    procedure ExpandedCliChatAndContractionsSwitchAccurately;
+    [Test]
+    procedure VerbStemmingAndExtendedWordFamiliesMatch;
+    [Test]
+    procedure TypographyRespectsExtendedRussianAbbreviations;
+    [Test]
+    procedure AnalyzeWordHotPathStaysFast;
   end;
 
 implementation
 
 uses
   Winapi.Windows,
+  System.Diagnostics,
   System.SysUtils,
   Ghbdtn.Analyzer,
   Ghbdtn.Heuristics,
   Ghbdtn.Layout,
+  Ghbdtn.Learning,
   Ghbdtn.LetterModel,
   Ghbdtn.Phrase,
   Ghbdtn.Reading,
@@ -220,6 +236,168 @@ begin
   Assert.IsTrue(R.Valid);
   R := ReadAsRussianKeepingEdges(LongRun, StartIdx, StopIdx);
   Assert.IsTrue(R.Valid);
+end;
+
+procedure TLanguageImprovementTests.HyphenatedCompoundWordsSwitchAndStayAccurate;
+var
+  Res: TAnalysisResult;
+begin
+  Res := AnalyzeWord('xnj-kb,j', lkEN);
+  Assert.IsTrue(Res.NeedsSwitch);
+  Assert.AreEqual('что-либо', Res.ConvertedText);
+
+  Res := AnalyzeWord('gj-yjdjve', lkEN);
+  Assert.IsTrue(Res.NeedsSwitch);
+  Assert.AreEqual('по-новому', Res.ConvertedText);
+
+  Res := AnalyzeWord('згдд-куйгуые', lkRU);
+  Assert.IsTrue(Res.NeedsSwitch);
+  Assert.AreEqual('pull-request', Res.ConvertedText);
+
+  Res := AnalyzeWord('куфв-щтдн', lkRU);
+  Assert.IsTrue(Res.NeedsSwitch);
+  Assert.AreEqual('read-only', Res.ConvertedText);
+
+  Assert.IsFalse(AnalyzeWord('по-новому', lkRU).NeedsSwitch);
+  Assert.IsFalse(AnalyzeWord('pull-request', lkEN).NeedsSwitch);
+  Assert.IsFalse(AnalyzeWord('read-only', lkEN).NeedsSwitch);
+end;
+
+procedure TLanguageImprovementTests.MixedLayoutWordKeepsOuterPunctuation;
+var
+  Res: TAnalysisResult;
+begin
+  Res := AnalyzeWord('(отрtlfrnbhjdfyj)', lkRU);
+  Assert.IsTrue(Res.NeedsSwitch);
+  Assert.AreEqual('(отредактировано)', Res.ConvertedText);
+
+  Res := AnalyzeWord('Сбjhrf,', lkRU);
+  Assert.IsTrue(Res.NeedsSwitch);
+  Assert.AreEqual('Сборка,', Res.ConvertedText);
+
+  Res := AnalyzeWord('академb.', lkRU);
+  Assert.IsTrue(Res.NeedsSwitch);
+  Assert.AreEqual('академию', Res.ConvertedText);
+
+  Res := AnalyzeWord('helдщ!', lkEN);
+  Assert.IsTrue(Res.NeedsSwitch);
+  Assert.AreEqual('hello!', Res.ConvertedText);
+
+  Assert.IsFalse(AnalyzeWord('слово,', lkRU).NeedsSwitch);
+  Assert.IsFalse(AnalyzeWord('напр.', lkRU).NeedsSwitch);
+end;
+
+procedure TLanguageImprovementTests.SelectionConversionUsesSentenceContext;
+begin
+  Assert.AreEqual('привет как веру',
+    ConvertSelectionSmart('привет как dthe', hmBalanced, nil));
+  Assert.AreEqual('take this celf',
+    ConvertSelectionSmart('take this celf', hmBalanced, nil));
+end;
+
+procedure TLanguageImprovementTests.ExpandedCliChatAndContractionsSwitchAccurately;
+var
+  Res: TAnalysisResult;
+begin
+  Res := AnalyzeWord('фкутэе', lkRU);
+  Assert.IsTrue(Res.NeedsSwitch);
+  Assert.AreEqual('aren''t', Res.ConvertedText);
+
+  Res := AnalyzeWord('цукутэе', lkRU);
+  Assert.IsTrue(Res.NeedsSwitch);
+  Assert.AreEqual('weren''t', Res.ConvertedText);
+
+  Res := AnalyzeWord('лгиусед', lkRU);
+  Assert.IsTrue(Res.NeedsSwitch);
+  Assert.AreEqual('kubectl', Res.ConvertedText);
+
+  Res := AnalyzeWord('пкуз', lkRU);
+  Assert.IsTrue(Res.NeedsSwitch);
+  Assert.AreEqual('grep', Res.ConvertedText);
+
+  Res := AnalyzeWord('ыгвщ', lkRU);
+  Assert.IsTrue(Res.NeedsSwitch);
+  Assert.AreEqual('sudo', Res.ConvertedText);
+
+  Res := AnalyzeWord('ьлвшк', lkRU);
+  Assert.IsTrue(Res.NeedsSwitch);
+  Assert.AreEqual('mkdir', Res.ConvertedText);
+
+  Res := AnalyzeWord('lfdfq', lkEN);
+  Assert.IsTrue(Res.NeedsSwitch);
+  Assert.AreEqual('давай', Res.ConvertedText);
+
+  Res := AnalyzeWord('crbym', lkEN);
+  Assert.IsTrue(Res.NeedsSwitch);
+  Assert.AreEqual('скинь', Res.ConvertedText);
+
+  Res := AnalyzeWord('cjpdjybvcz', lkEN);
+  Assert.IsTrue(Res.NeedsSwitch);
+  Assert.AreEqual('созвонимся', Res.ConvertedText);
+
+  Res := AnalyzeWord('gkfythrf', lkEN);
+  Assert.IsTrue(Res.NeedsSwitch);
+  Assert.AreEqual('планерка', Res.ConvertedText);
+end;
+
+procedure TLanguageImprovementTests.VerbStemmingAndExtendedWordFamiliesMatch;
+begin
+  Assert.IsTrue(LearnedFormsMatch('коммитить', 'коммиты'));
+  Assert.IsTrue(LearnedFormsMatch('коммитить', 'коммитила'));
+  Assert.IsTrue(LearnedFormsMatch('деплоить', 'деплоите'));
+  Assert.IsTrue(LearnedFormsMatch('хорошо', 'лучше'));
+  Assert.IsTrue(LearnedFormsMatch('плохо', 'хуже'));
+  Assert.IsTrue(LearnedFormsMatch('брать', 'взял'));
+  Assert.IsTrue(LearnedFormsMatch('говорить', 'сказал'));
+  Assert.IsFalse(LearnedFormsMatch('привет', 'привычка'));
+  Assert.IsFalse(LearnedFormsMatch('state', 'stats'));
+end;
+
+procedure TLanguageImprovementTests.TypographyRespectsExtendedRussianAbbreviations;
+var
+  OldLen: Integer;
+  NewText, Learn: string;
+begin
+  Assert.IsFalse(TryFixLineTail('см. табл. первая', ' ',
+    [lfSentenceCapital], nil, OldLen, NewText, Learn));
+  Assert.IsFalse(TryFixLineTail('проф. иванов', ' ',
+    [lfSentenceCapital], nil, OldLen, NewText, Learn));
+end;
+
+procedure TLanguageImprovementTests.AnalyzeWordHotPathStaysFast;
+const
+  Samples: array[0..9] of string = (
+    'привет', 'hello', 'ghbdtn', 'руддщ', '[jhjij',
+    'xnj-kb,j', 'згдд-куйгуые', 'работюьв', 'отрtlfrnbhjdfyj', 'example.com'
+  );
+  SampleLangs: array[0..9] of TLangKind = (
+    lkRU, lkEN, lkEN, lkRU, lkEN, lkEN, lkRU, lkRU, lkRU, lkEN
+  );
+var
+  Watch: TStopwatch;
+  I, Idx: Integer;
+  SwitchedCount: Integer;
+begin
+  // Warm up lazily initialized structures before timing.
+  for Idx := Low(Samples) to High(Samples) do
+    AnalyzeWord(Samples[Idx], SampleLangs[Idx]);
+
+  SwitchedCount := 0;
+  Watch := TStopwatch.StartNew;
+  for I := 1 to 500 do
+    for Idx := Low(Samples) to High(Samples) do
+    begin
+      if AnalyzeWord(Samples[Idx], SampleLangs[Idx]).NeedsSwitch then
+        Inc(SwitchedCount);
+      if AnalyzeWordPrefix('ghbd', lkEN, 4, hmBalanced, nil).NeedsSwitch then
+        Inc(SwitchedCount);
+    end;
+  Watch.Stop;
+  Assert.IsTrue(SwitchedCount > 0);
+  // 5000 full word analyses + 5000 prefix checks must finish well under 1 s
+  // even in an unoptimized Debug build.
+  Assert.IsTrue(Watch.ElapsedMilliseconds < 1000,
+    Format('Hot path took %d ms for 10000 evaluations', [Watch.ElapsedMilliseconds]));
 end;
 
 initialization
